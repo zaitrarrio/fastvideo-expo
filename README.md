@@ -96,9 +96,12 @@ Inferred (ranked, needs phone evidence):
    (weights 0.84 + half-KV cache 0.53 @320×192 + cross-K/V 0.19 +
    workspace/decode); build 8's 480×272 default was ≳2.1 GB, with no
    increased-memory entitlement. The entitlement
-   (`com.apple.developer.kernel.increased-memory-limit`) is now
-   requested in `app.json`; if signing rejects it, that is a
-   credential/profile gate, not a code fix.
+   (`com.apple.developer.kernel.increased-memory-limit`) was requested
+   in `app.json` and EAS build 9 failed signing: the provisioning
+   profile does not include the Increased Memory Limit capability.
+   It was reverted to ship; enabling it is a credential/profile gate
+   (enable the capability on the App ID, regenerate the profile,
+   re-add the entitlement), not a code fix.
 3. Causal shader compile failure on the phone's Metal driver.
 
 Diagnostics: the on-device panel shows the matrix selection, cache
