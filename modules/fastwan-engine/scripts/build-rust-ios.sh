@@ -61,6 +61,10 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 for target in $TARGETS; do
+  if [ "${FASTWAN_FORCE_RUST:-0}" != "1" ] && [ -f "$RUST_DIR/prebuilt/$target/libfastwan_engine.a" ]; then
+    info "prebuilt libfastwan_engine.a already staged for $target; skipping (FASTWAN_FORCE_RUST=1 to rebuild)"
+    continue
+  fi
   info "cargo build --release --target $target"
   (cd "$RUST_DIR" && cargo build --release --target "$target")
 
