@@ -1,0 +1,40 @@
+{
+  "expo": {
+    "name": "FastVideo",
+    "slug": "fastvideo-expo",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "scheme": "fastvideo",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "ai.advancedai.fastvideo",
+      "infoPlist": {
+        "NSPhotoLibraryAddUsageDescription": "Save generated videos to your camera roll."
+      }
+    },
+    "android": {
+      "package": "ai.advancedai.fastvideo",
+      "adaptiveIcon": {
+        "backgroundColor": "#0b0e13",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-video",
+      "expo-secure-store",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Save generated videos to your camera roll.",
+          "savePhotosPermission": "Save generated videos to your camera roll."
+        }
+      ],
+      "expo-sharing"
+    ]
+  }
+}
