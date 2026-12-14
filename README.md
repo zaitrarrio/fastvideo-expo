@@ -1,11 +1,27 @@
 # FastVideo (Expo)
 
 iOS-first Expo app to debut the FastVideo models: **H3** (h3-rs), **FastWan**
-(fastwan-rs), **LTX-2.5 distilled**, and **LongLive** (1.3B + 2.0 5B).
+(fastwan-rs), **SFwan** (Self-Forcing Wan2.1-T2V-1.3B causal streaming, via
+fastwan-rs causal mode), **LTX-2.5 distilled**, and **LongLive** (1.3B + 2.0 5B).
+
+| Model | DiT size (encoder excluded) | Runtime | Audio |
+|---|---|---|---|
+| FastWan 1.3B | Q4 0.88 GB | Remote GPU · on-device candidate | No |
+| SFwan (Self-Forcing) 1.3B | ~2.6 GB bf16 · Q4 ~0.9 GB (estimate) | Remote GPU · on-device candidate | No |
+| LongLive 1.3B / 2.0 5B | ~2.7 GB fp16 / ~10 GB bf16 | 1.3B on-device candidate · 2.0 remote | No |
+| H3 | ~42 GB class | Remote GPU only | Yes |
+| LTX-2.5 Distilled 22B | ~38 GB + connectors/VAE ~8 GB | Remote GPU only | Yes |
+
+SFwan is autoregressive streaming: 3 latent frames per block, 4 forwards per
+block over cached KV, re-promptable mid-stream (upstream: 17 FPS, sub-second
+latency on H100). fastwan-rs causal mode runs the Self-Forcing and
+History-Forcing checkpoints, GPU-verified coherent Dec 3, 2026 (9/9 causal
+configs). Published generator file is 5.7 GB fp32.
 
 Models run on **remote GPU** (FastVideo Studio → RunPod serverless or a rented
 pod), not on-device — DiT weights/VRAM far exceed an iPhone. FastWan's Q4 tiny
 profile is browser-proven and an on-device native candidate for a future path;
+SFwan and LongLive 1.3B are likewise on-device candidates, not running in-app today;
 v1 is remote for every model. Model sizes in the app are **DiT-only**: text
 encoding is served by the text-encoder service
 ([zaitrarrio/text-encoder-rs](https://github.com/zaitrarrio/text-encoder-rs)),
@@ -29,7 +45,10 @@ endpoint in the app's Endpoint section (Studio Worker URL, or a pod's
 Engines: `h3`, `fastwan`, `ltx`, `longlive`. Catalog model ids include
 `fasth3-v2` (H3 default, 1344×768×124), `fastwan-1.3b` (480×272×33 Q4 tiny
 profile default in-app; 832×480×81 also served), LTX-2.5 distilled family,
-`longlive-1.3b`. Note: at the catalog commit researched, Studio jobs cannot
+`longlive-1.3b`. SFwan submits under engine `fastwan` with model
+`self-forcing` / `history-forcing` (832×480, 4 steps/block defaults); if the
+Studio catalog has no causal-checkpoint knob yet, those ids ride along for
+when it lands, same as the decoder option below. Note: at the catalog commit researched, Studio jobs cannot
 select FastWan's stock VAE decoder (no catalog knob) even though
 `fastwan serve` supports `decoder:"taehv"|"vae"` per request — the app sends it
 in `options` for when the knob lands.

@@ -1,4 +1,4 @@
-export type ModelId = 'fastwan' | 'h3' | 'ltx' | 'longlive';
+export type ModelId = 'fastwan' | 'sfwan' | 'h3' | 'ltx' | 'longlive';
 
 export interface Variant {
   id: string;
@@ -40,6 +40,24 @@ export const MODELS: ModelCard[] = [
       'A red fox trotting through fresh snow at dawn, breath visible, cinematic',
       'A paper plane gliding over a miniature city at golden hour',
       'Ocean waves crashing against a lighthouse, slow motion spray',
+    ],
+  },
+  {
+    id: 'sfwan', engine: 'fastwan',
+    name: 'SFwan',
+    tagline: 'Self-Forcing Wan2.1-T2V-1.3B, causal streaming distill (gdhe17/Self-Forcing): 3 latent frames/block, 4 forwards/block, KV-cached, re-promptable mid-stream. No audio. Runs today via fastwan-rs causal mode (GPU-verified coherent Dec 3, 2026, 9/9 causal configs); upstream 17 FPS, sub-second latency on H100. Remote GPU for v1, on-device candidate.',
+    ditSize: 'DiT ~2.6 GB bf16 (published generator 5.7 GB fp32) · Q4 ~0.9 GB (estimate)',
+    runtime: 'Remote GPU · on-device candidate',
+    variants: [
+      { id: 'self-forcing', label: 'Self-Forcing', note: 'causal streaming, default' },
+      { id: 'history-forcing', label: 'History-Forcing', note: 'causal, verified checkpoint' },
+    ],
+    decoders: ['taehv', 'vae'],
+    defaults: { width: 832, height: 480, frames: 161, steps: 4 },
+    examples: [
+      'A continuous drone flight over a coastal cliff at sunrise, waves below',
+      'Walking through a rainy neon street, reflections shifting as the camera moves',
+      'A campfire in a pine forest at dusk, sparks rising, camera slowly circling',
     ],
   },
   {
