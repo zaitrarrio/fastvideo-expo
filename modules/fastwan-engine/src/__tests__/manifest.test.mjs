@@ -107,18 +107,45 @@ test('base64DecodedLength and resolveSeqLen', () => {
   assert.throws(() => resolveSeqLen(33 * 4096 * 2, 32), /requires/);
 });
 
-test('validateGenerateOptions', () => {
+test('validateGenerateOptions: iPhone matrix clip', () => {
   const base = { seed: 42, width: 480, height: 272, frames: 33, steps: 3 };
   assert.equal(validateGenerateOptions({ ...base, galleryId: 'x.safetensors' }).galleryId, 'x.safetensors');
+  assert.equal(validateGenerateOptions({ ...base, galleryId: 'x', frames: 17 }).frames, 17);
   assert.throws(() => validateGenerateOptions(base), /exactly one/);
   assert.throws(
     () => validateGenerateOptions({ ...base, galleryId: 'x', embedsBase64: 'AAAA' }),
     /exactly one/
   );
-  assert.throws(() => validateGenerateOptions({ ...base, galleryId: 'x', width: 500 }), /multiples of 16/);
-  assert.throws(() => validateGenerateOptions({ ...base, galleryId: 'x', frames: 32 }), /4n\+1/);
+  // Every desktop-range combination is rejected with a matrix error.
+  for (const patch of [
+    { width: 832, height: 480, frames: 81 },
+    { width: 480, height: 832 },
+    { width: 640, height: 352 },
+    { width: 500 },
+    { frames: 49 },
+    { frames: 81 },
+    { frames: 32 },
+    { variant: 'i8' },
+    { variant: 'f16' },
+    { upscale: 4 },
+    { attention: 'dense' },
+    { attention: 'vsa' },
+    { f16Mode: 'on' },
+    { f16Mode: 'attn-only' },
+  ]) {
+    assert.throws(
+      () => validateGenerateOptions({ ...base, galleryId: 'x', ...patch }),
+      /iPhone|not supported/,
+      JSON.stringify(patch)
+    );
+  }
   assert.throws(() => validateGenerateOptions({ ...base, galleryId: 'x', steps: 4 }), /steps must be 3/);
   assert.throws(() => validateGenerateOptions({ ...base, galleryId: 'x', seed: -1 }), /seed/);
+  // Proven build-8 defect: halfKv leaked into clip must be stripped, not throw.
+  const leaked = validateGenerateOptions({ ...base, galleryId: 'x', halfKv: true });
+  assert.equal(leaked.halfKv, false);
+  assert.equal(leaked.attention, 'auto');
+  assert.equal(leaked.f16Mode, 'off');
   // base64 embeds: 4096 f16 values = 8192 bytes -> seqLen 1
   const embedsBase64 = Buffer.alloc(8192).toString('base64');
   assert.equal(validateGenerateOptions({ ...base, embedsBase64 }).seqLen, 1);
@@ -158,44 +185,45 @@ test('weightsStatusForVariant with and without upscaler', () => {
   assert.equal(weightsStatusForVariant(0, 0, 0, dit), 'missing');
 });
 
-test('validateGenerateOptions long mode, upscale, variant/mode match', () => {
-  const long = { galleryId: 'x', seed: 1, width: 480, height: 272, frames: 165, steps: 4 };
-  // Mode/variant default to clip/f4 unless requested; long is explicit here
-  // (165f/4 steps without a mode is rejected as a clip):
-  assert.throws(() => validateGenerateOptions(long), /steps must be 3/);
-  assert.equal(validateGenerateOptions({ ...long, mode: 'long' }).variant, 'sf4');
-  assert.equal(validateGenerateOptions({ ...long, variant: 'si8' }).mode, 'long');
-  assert.equal(validateGenerateOptions({ ...long, mode: 'long', upscale: 2 }).upscale, 2);
-  for (const frames of [165, 321, 477, 969, 9, 21]) {
-    assert.equal(isValidLongFrames(frames), true, `${frames}`);
-    assert.equal(validateGenerateOptions({ ...long, mode: 'long', frames }).frames, frames);
+test('validateGenerateOptions: iPhone matrix long, leaks stripped', () => {
+  const long = { galleryId: 'x', seed: 1, width: 320, height: 192, frames: 165, steps: 4, mode: 'long' };
+  assert.equal(validateGenerateOptions(long).variant, 'sf4');
+  assert.equal(validateGenerateOptions({ ...long, upscale: 2 }).upscale, 2);
+  for (const [width, height, frames] of [
+    [320, 192, 165], [320, 192, 321], [320, 192, 477],
+    [480, 272, 165], [480, 272, 321],
+  ]) {
+    assert.equal(validateGenerateOptions({ ...long, width, height, frames }).frames, frames);
   }
-  for (const frames of [17, 49, 164, 166, 981]) {
-    assert.equal(isValidLongFrames(frames), false, `${frames}`);
-    assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', frames }), /9 \+ 12k/);
+  for (const patch of [
+    { width: 640, height: 352 },
+    { width: 480, height: 272, frames: 477 },
+    { frames: 969 },
+    { frames: 9 },
+    { variant: 'si8' },
+    { variant: 'sf16' },
+    { variant: 'f4' },
+    { upscale: 4 },
+    { upscale: 3 },
+    { f16Mode: 'on' },
+    { halfKv: false },
+  ]) {
+    assert.throws(
+      () => validateGenerateOptions({ ...long, ...patch }),
+      /iPhone|not supported|cannot run/,
+      JSON.stringify(patch)
+    );
   }
-  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', steps: 3 }), /steps must be 4/);
-  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', upscale: 3 }), /upscale must be 0, 2, or 4/);
-  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', variant: 'f4' }), /cannot run in long mode/);
-  assert.throws(
-    () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, variant: 'sf4' }),
-    /steps must be 4/ // variant sf4 implies long, so clip steps are rejected
-  );
+  assert.throws(() => validateGenerateOptions({ ...long, steps: 3 }), /steps must be 4/);
+  // Proven build-8 defect: attention leaked clip -> long is stripped.
+  const leaked = validateGenerateOptions({ ...long, attention: 'vsa' });
+  assert.equal(leaked.attention, 'auto');
+  assert.equal(leaked.halfKv, true);
   assert.throws(
     () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, mode: 'clip', variant: 'sf4' }),
     /cannot run in clip mode/
   );
-  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', attention: 'vsa' }), /clip mode only/);
-  assert.throws(
-    () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, halfKv: true }),
-    /long mode only/
-  );
-  const clip = validateGenerateOptions({
-    galleryId: 'x', seed: 1, width: 832, height: 480, frames: 81, steps: 3,
-    variant: 'i8', upscale: 4, attention: 'vsa', f16Mode: 'attn-only',
-  });
-  assert.deepEqual(
-    { mode: clip.mode, variant: clip.variant, upscale: clip.upscale, attention: clip.attention, f16Mode: clip.f16Mode },
-    { mode: 'clip', variant: 'i8', upscale: 4, attention: 'vsa', f16Mode: 'attn-only' }
-  );
+  // Generic long-length rule still exists for geometry math.
+  assert.equal(isValidLongFrames(969), true);
+  assert.equal(isValidLongFrames(49), false);
 });

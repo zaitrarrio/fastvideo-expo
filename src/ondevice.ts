@@ -26,20 +26,37 @@
 // Whatever the source dtype, embeds handed to the native bridge are
 // little-endian f16, base64-encoded, dim 4096 (Wan UMT5-XXL width).
 
+import {
+  ALL_ATTENTION, ALL_CLIP_LENGTHS, ALL_F16_MODES, ALL_LONG_LENGTHS, ALL_SIZES,
+  ALL_UPSCALES, cacheFramesFor, clampSelection, defaultSelection,
+  estimateOnDeviceMemoryBytes, formatMemoryEstimate, validateSelection,
+  type AttentionMode, type F16Mode, type OnDeviceMode, type OnDeviceSelection,
+  type SizeOption, type VariantKey,
+} from './supportMatrix.ts';
+
+export {
+  ALL_ATTENTION, ALL_CLIP_LENGTHS, ALL_F16_MODES, ALL_LONG_LENGTHS, ALL_SIZES,
+  ALL_UPSCALES, cacheFramesFor, clampSelection, defaultSelection,
+  estimateOnDeviceMemoryBytes, formatMemoryEstimate, validateSelection,
+};
+export type { AttentionMode, F16Mode, OnDeviceMode, OnDeviceSelection, SizeOption, VariantKey };
+export {
+  ALL_VARIANT_KEYS, LONG_SINK_FRAMES, MATRIX_REASON, SUPPORT_MATRIX,
+  attentionOptionState, f16OptionState, framesOptionState, halfKvOptionState,
+  sizeOptionState, supportedFrames, supportedSizes, upscaleOptionState,
+  variantOptionState,
+} from './supportMatrix.ts';
+export type { MemoryEstimate, OptionState } from './supportMatrix.ts';
+
 export const EXPECTED_DIT_BYTES = 877_080_928; // FastWan f4 DiT
 export const EXPECTED_TAE_BYTES = 22_642_902; // TAEHV decoder
 export const EXPECTED_UPSCALER_BYTES = 2_490_032; // Real-ESRGAN realesr-animevideov3
 export const EXPECTED_TOTAL_BYTES = EXPECTED_DIT_BYTES + EXPECTED_TAE_BYTES;
 export const EMBED_DIM = 4096;
 export const ON_DEVICE_DEFAULTS = { width: 480, height: 272, frames: 33, steps: 3 };
-export const ON_DEVICE_LONG_DEFAULTS = { width: 480, height: 272, frames: 165, steps: 4 };
+export const ON_DEVICE_LONG_DEFAULTS = { width: 320, height: 192, frames: 165, steps: 4 };
 
-// ---------- on-device modes (mirroring fastwan.dev) ----------
-
-export type OnDeviceMode = 'clip' | 'long';
-export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16';
-export type AttentionMode = 'auto' | 'dense' | 'vsa';
-export type F16Mode = 'off' | 'on' | 'attn-only';
+// ---------- on-device modes (iPhone matrix: src/supportMatrix.ts) ----------
 
 export interface VariantInfo {
   key: VariantKey;
@@ -69,76 +86,36 @@ export function defaultVariantForMode(mode: OnDeviceMode): VariantKey {
   return mode === 'long' ? 'sf4' : 'f4';
 }
 
-export interface SizeOption { width: number; height: number; label: string }
-export const CLIP_SIZES: SizeOption[] = [
-  { width: 832, height: 480, label: '832×480' },
-  { width: 480, height: 832, label: '480×832' },
-  { width: 640, height: 352, label: '640×352' },
-  { width: 480, height: 272, label: '480×272' },
-];
-export const LONG_SIZES: SizeOption[] = [
-  { width: 320, height: 192, label: '320×192' },
-  { width: 480, height: 272, label: '480×272' },
-  { width: 640, height: 352, label: '640×352' },
-];
-export function sizesForMode(mode: OnDeviceMode): SizeOption[] {
-  return mode === 'long' ? LONG_SIZES : CLIP_SIZES;
+export const CLIP_SIZES: SizeOption[] = ALL_SIZES;
+export const LONG_SIZES: SizeOption[] = ALL_SIZES;
+/** All sizes ever offered; unsupported ones render disabled (supportMatrix). */
+export function sizesForMode(_mode: OnDeviceMode): SizeOption[] {
+  return ALL_SIZES;
 }
-/** Clip lengths (frames, 4n+1); 81f = 5 s at 16 fps. */
-export const CLIP_LENGTHS = [81, 49, 33, 17];
-/** Long lengths (frames, 9 + 12k); 165f ≈ 10 s at 16 fps. */
-export const LONG_LENGTHS = [165, 321, 477, 969];
+/** All clip lengths ever offered; unsupported render disabled. */
+export const CLIP_LENGTHS = ALL_CLIP_LENGTHS;
+/** All long lengths ever offered; unsupported render disabled. */
+export const LONG_LENGTHS = ALL_LONG_LENGTHS;
 export function lengthsForMode(mode: OnDeviceMode): number[] {
   return mode === 'long' ? LONG_LENGTHS : CLIP_LENGTHS;
 }
-export const UPSCALE_OPTIONS = [0, 2, 4] as const;
+export const UPSCALE_OPTIONS = ALL_UPSCALES;
 export type UpscaleOption = (typeof UPSCALE_OPTIONS)[number];
 
-export interface OnDeviceSelection {
-  mode: OnDeviceMode;
-  variant: VariantKey;
-  width: number;
-  height: number;
-  frames: number;
-  upscale: number;
-}
 export function outputDims(sel: { width: number; height: number; upscale: number }): { width: number; height: number } {
   const scale = sel.upscale > 0 ? sel.upscale : 1;
   return { width: sel.width * scale, height: sel.height * scale };
 }
-/** Mobile K/V cache size in latent frames (sink is always 3). */
+/** Mobile K/V cache size in latent frames (sink is always 3); 0 if unsupported. */
 export function longCacheFrames(width: number, height: number): number {
-  return width * height <= 320 * 192 ? 12 : 9;
+  return cacheFramesFor('long', width, height);
 }
-/** Honest warnings for selections fastwan.dev does not flag for phones. */
+/** Matrix violations for a selection (empty when fully supported). */
 export function onDeviceWarnings(sel: OnDeviceSelection): string[] {
-  const warnings: string[] = [];
-  const info = variantInfo(sel.variant);
-  if (info && !info.mobile) {
-    warnings.push(
-      `${info.key} (${formatBytes(info.bytes)}) is not phone-flagged in the weights manifest — ` +
-      'only f4/sf4 are. It may be slow or run out of memory on this phone.');
-  }
-  if (sel.mode === 'clip' && sel.width * sel.height >= 832 * 480) {
-    warnings.push('832×480 is the largest clip size — expect high memory use and slow generation on a phone.');
-  }
-  if (sel.upscale === 4) {
-    const out = outputDims(sel);
-    warnings.push(
-      `×4 upscale writes ${out.width}×${out.height} frames (the web version caps phones at ×2 for ` +
-      'playback-window memory; here frames stream to MP4 one at a time, but ×4 still costs ' +
-      'the most memory and time).');
-  } else if (sel.upscale === 2 && sel.width * sel.height >= 832 * 480) {
-    const out = outputDims(sel);
-    warnings.push(`×2 upscale at this size writes ${out.width}×${out.height} frames — high memory use.`);
-  }
-  if (sel.mode === 'long' && sel.frames >= 969) {
-    warnings.push('969 frames is ~60 s at 16 fps — a long generation; Stop keeps the partial video.');
-  }
-  return warnings;
+  return validateSelection(sel);
 }
 /** History/result label, e.g. "on-device long sf4 · 480×272 · 165f · ×2". */
-export function historyVariantLabel(sel: OnDeviceSelection & { stopped?: boolean }): string {
+export function historyVariantLabel(sel: Pick<OnDeviceSelection, 'mode'|'variant'|'width'|'height'|'frames'|'upscale'> & { stopped?: boolean }): string {
   const base = `on-device ${sel.mode} ${sel.variant} · ${sel.width}×${sel.height} · ${sel.frames}f` +
     (sel.upscale > 0 ? ` · ×${sel.upscale}` : '');
   return sel.stopped ? `${base} · stopped (partial)` : base;
@@ -159,6 +136,8 @@ export interface WeightsState {
 export interface GalleryItem { id: string; prompt: string }
 export interface BridgeProgress {
   phase: string;
+  /** Native diagnostics line (adapter limits, kv_caps, memory estimate). */
+  diagnostics?: string;
   fraction: number; // 0..1
   downloadedBytes?: number;
   totalBytes?: number;
@@ -181,6 +160,7 @@ export interface GenerateOpts {
 }
 export interface GenerateResult {
   videoUri: string;
+  diagnostics?: string;
   framesWritten?: number;
   stopped?: boolean;
 }
@@ -313,6 +293,8 @@ export interface GateInput {
   variant?: VariantKey;
   mode?: OnDeviceMode;
   upscale?: number;
+  /** Full selection; validated against the iPhone support matrix. */
+  selection?: OnDeviceSelection;
 }
 export interface Gate { ok: boolean; reason?: string }
 
@@ -328,8 +310,12 @@ export function generateGate(input: GateInput): Gate {
       return { ok: false, reason: `Variant ${input.variant} is a ${info.causal ? 'long' : 'clip'} checkpoint and cannot run in ${input.mode} mode.` };
     }
   }
-  if (input.upscale !== undefined && ![0, 2, 4].includes(input.upscale)) {
-    return { ok: false, reason: `Upscale must be off, ×2, or ×4, got ${input.upscale}.` };
+  if (input.selection) {
+    const errors = validateSelection(input.selection);
+    if (errors.length > 0) return { ok: false, reason: errors[0] };
+  }
+  if (input.upscale !== undefined && ![0, 2].includes(input.upscale)) {
+    return { ok: false, reason: `Upscale must be off or ×2 on iPhone (×4 is outside the verified matrix), got ${input.upscale}.` };
   }
   if (!input.weights || input.weights.status !== 'ready') {
     const variantNote = input.variant ? ` for variant ${input.variant}` : '';
@@ -511,7 +497,88 @@ export async function runOnDeviceGenerate(
   const g = generateGate(gate);
   if (!g.ok) throw new Error(g.reason);
   if (!bridge) throw new Error('On-device engine unavailable (native module absent).');
-  const result = await bridge.generateOnDevice(opts, onProgress);
+  // Strip irrelevant cross-mode options instead of letting them leak into
+  // a validation throw (proven build-8 defect: halfKv sent in clip mode,
+  // attention leaked clip -> long). Relevant unsupported values are
+  // rejected against the matrix before the bridge is touched.
+  const mode: OnDeviceMode = opts.mode ?? (opts.variant === 'sf4' || opts.variant === 'si8' || opts.variant === 'sf16' ? 'long' : 'clip');
+  const selection = clampSelection({
+    mode, variant: opts.variant, width: opts.width, height: opts.height,
+    frames: opts.frames, upscale: opts.upscale, attention: opts.attention,
+    f16Mode: opts.f16Mode, halfKv: opts.halfKv,
+  });
+  const requested: OnDeviceSelection = {
+    ...selection,
+    variant: opts.variant ?? selection.variant,
+    width: opts.width, height: opts.height, frames: opts.frames,
+    upscale: opts.upscale ?? 0,
+    attention: mode === 'clip' ? (opts.attention ?? 'auto') : 'auto',
+    f16Mode: opts.f16Mode ?? 'off',
+    halfKv: mode === 'long' ? (opts.halfKv ?? true) : false,
+  };
+  const errors = validateSelection(requested);
+  if (errors.length > 0) throw new Error(errors[0]);
+  const cleanOpts: GenerateOpts = { ...opts, mode, variant: requested.variant, upscale: requested.upscale, f16Mode: 'off' };
+  if (mode === 'clip') { cleanOpts.attention = 'auto'; delete cleanOpts.halfKv; }
+  else { cleanOpts.halfKv = true; delete cleanOpts.attention; }
+  const result = await bridge.generateOnDevice(cleanOpts, onProgress);
   if (!result?.videoUri) throw new Error('On-device generation returned no video URI.');
   return result;
+}
+
+// ---------- persisted on-device settings (build-8 clamp on load) ----------
+
+export interface OdSettings {
+  clipVariant: VariantKey; longVariant: VariantKey;
+  upscale: number; attention: AttentionMode; f16Mode: F16Mode; halfKv: boolean;
+  clipWidth: number; clipHeight: number; clipFrames: number;
+  longWidth: number; longHeight: number; longFrames: number;
+}
+/** Safest defaults: clip f4 480×272×33; long sf4 320×192×165, upscale off,
+ *  half-KV locked on, f16 off, attention auto. */
+export const OD_DEFAULT_SETTINGS: OdSettings = {
+  clipVariant: 'f4', longVariant: 'sf4', upscale: 0, attention: 'auto',
+  f16Mode: 'off', halfKv: true,
+  clipWidth: 480, clipHeight: 272, clipFrames: 33,
+  longWidth: 320, longHeight: 192, longFrames: 165,
+};
+
+/**
+ * Clamp persisted settings (including build-8 desktop-range values and
+ * garbage) into the iPhone matrix. Each mode is clamped through
+ * clampSelection so dependent controls re-validate together (e.g. long
+ * 480×272 + 477f -> 321f; 640×352/969f -> 320×192×477; ×4 -> ×2;
+ * i8/si8/f16 variants -> f4/sf4; f16 kernels -> off; half-KV -> on).
+ */
+export function clampOdSettings(raw: unknown): OdSettings {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<OdSettings>;
+  const clip = clampSelection({
+    mode: 'clip', variant: r.clipVariant, width: r.clipWidth, height: r.clipHeight,
+    frames: r.clipFrames, upscale: r.upscale, attention: r.attention,
+    f16Mode: r.f16Mode, halfKv: r.halfKv,
+  });
+  const long = clampSelection({
+    mode: 'long', variant: r.longVariant, width: r.longWidth, height: r.longHeight,
+    frames: r.longFrames, upscale: r.upscale, attention: r.attention,
+    f16Mode: r.f16Mode, halfKv: r.halfKv,
+  });
+  return {
+    clipVariant: clip.variant, longVariant: long.variant,
+    upscale: clip.upscale, attention: 'auto', f16Mode: 'off', halfKv: true,
+    clipWidth: clip.width, clipHeight: clip.height, clipFrames: clip.frames,
+    longWidth: long.width, longHeight: long.height, longFrames: long.frames,
+  };
+}
+
+/** The full matrix selection for the active mode from persisted settings. */
+export function selectionForMode(settings: OdSettings, mode: OnDeviceMode): OnDeviceSelection {
+  return clampSelection(mode === 'long'
+    ? { mode, variant: settings.longVariant, width: settings.longWidth,
+        height: settings.longHeight, frames: settings.longFrames,
+        upscale: settings.upscale, attention: settings.attention,
+        f16Mode: settings.f16Mode, halfKv: settings.halfKv }
+    : { mode, variant: settings.clipVariant, width: settings.clipWidth,
+        height: settings.clipHeight, frames: settings.clipFrames,
+        upscale: settings.upscale, attention: settings.attention,
+        f16Mode: settings.f16Mode, halfKv: settings.halfKv });
 }

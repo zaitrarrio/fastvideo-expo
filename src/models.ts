@@ -27,8 +27,8 @@ export const MODELS: ModelCard[] = [
   {
     id: 'fastwan', engine: 'fastwan',
     name: 'FastWan',
-    tagline: 'Wan2.1-T2V-1.3B, distilled, 3-step DMD clip. Runs ON DEVICE by default (f4/i8/f16 DiT + TAEHV, optional Real-ESRGAN ×2/×4 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
-    ditSize: 'DiT f4 0.88 GB · i8 1.56 GB · f16 2.98 GB (encoder excluded)',
+    tagline: 'Wan2.1-T2V-1.3B, distilled, 3-step DMD clip. Runs ON DEVICE by default in the verified iPhone matrix (f4 DiT + TAEHV, 480×272, 17/33 frames, optional Real-ESRGAN ×2 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
+    ditSize: 'DiT f4 0.88 GB on device (encoder excluded)',
     runtime: 'On device (default) · Remote GPU option',
     variants: [
       { id: 'fastwan-1.3b', label: 'FastWan 1.3B · 3 steps', note: 'live catalog model; tiny size default' },
@@ -44,8 +44,8 @@ export const MODELS: ModelCard[] = [
   {
     id: 'sfwan', engine: 'fastwan',
     name: 'SFwan',
-    tagline: 'Self-Forcing Wan2.1-T2V-1.3B, causal long-video distill (gdhe17/Self-Forcing): 3 latent frames/block, 4 forwards/block, KV-cached, 165–969 frames, Stop keeps the partial video (no re-prompt/extend). No audio. Runs ON DEVICE by default (sf4/si8/sf16 DiT + TAEHV, optional Real-ESRGAN ×2/×4 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
-    ditSize: 'DiT sf4 0.84 GB · si8 1.49 GB · sf16 2.84 GB (encoder excluded)',
+    tagline: 'Self-Forcing Wan2.1-T2V-1.3B, causal long-video distill (gdhe17/Self-Forcing): 3 latent frames/block, 4 forwards/block, KV-cached, Stop keeps the partial video (no re-prompt/extend). No audio. Runs ON DEVICE by default in the verified iPhone matrix (sf4 DiT + TAEHV, 320×192 up to 477 frames or 480×272 up to 321, half-KV on, optional Real-ESRGAN ×2 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
+    ditSize: 'DiT sf4 0.84 GB on device (encoder excluded)',
     runtime: 'On device (default) · Remote GPU option',
     variants: [
       { id: 'self-forcing-1.3b', label: 'Self-Forcing 1.3B', note: 'causal streaming, default', task: 'long' },
@@ -103,12 +103,12 @@ export const MODELS: ModelCard[] = [
   {
     id: 'longlive', engine: 'longlive',
     name: 'LongLive',
-    tagline: 'Realtime interactive long video. 1.3B is an on-device candidate at Q4; 2.0 5B is remote/desktop.',
+    tagline: 'Realtime interactive long video. NOT available on device (weights not converted/published for this engine yet; non-commercial licence) and not job-enabled remotely (Studio catalog: cli_only, serve: false). On-device long mode is Self-Forcing (SFwan card) — SF weights are never labelled LongLive.',
     ditSize: '1.3B DiT ~2.7 GB fp16 / 1.4 GB int8 · 2.0 5B bf16 ~10 GB, NVFP4 ~2.5 GB',
-    runtime: '1.3B on-device candidate · 2.0 remote GPU',
+    runtime: 'Unavailable: no on-device build; remote catalog entries are cli_only (not job-enabled)',
     variants: [
-      { id: 'longlive2-rs', label: 'LongLive 2.0 5B', note: 'catalog default', task: 'long', defaults: { width: 1280, height: 704, frames: 253, steps: 4 } },
-      { id: 'longlive-rs-1.0', label: 'LongLive 1.0 1.3B', note: 'Wan2.1-T2V-1.3B + LoRA', task: 'long', defaults: { width: 832, height: 480, frames: 237, steps: 4 } },
+      { id: 'longlive2-rs', label: 'LongLive 2.0 5B', note: 'cli_only in Studio catalog — not job-enabled', task: 'long', defaults: { width: 1280, height: 704, frames: 253, steps: 4 } },
+      { id: 'longlive-rs-1.0', label: 'LongLive 1.0 1.3B', note: 'Wan2.1-T2V-1.3B + LoRA · cli_only — not job-enabled · CC BY-NC-SA', task: 'long', defaults: { width: 832, height: 480, frames: 237, steps: 4 } },
     ],
     defaults: { width: 1280, height: 704, frames: 253, steps: 4 },
     examples: [

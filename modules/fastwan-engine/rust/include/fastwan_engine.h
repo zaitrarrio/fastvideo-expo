@@ -3,10 +3,14 @@
  *
  * Engine: fastwan-rs rev e04cd1401560518b094777a0d05cc5ead7c56f05,
  * native wgpu backend (wgpu -> Metal on iOS; NOT a WebGPU webview).
- * Models: FastWan2.1-T2V-1.3B clip DiT (f4/i8/f16 variants) and the
- * Self-Forcing causal DiT (sf4/si8/sf16) for long video, TAEHV
+ * Models: FastWan2.1-T2V-1.3B clip DiT (f4 on iPhone) and the
+ * Self-Forcing causal DiT (sf4 on iPhone) for long video, TAEHV
  * (taew2_1) decoder, optional Real-ESRGAN realesr-animevideov3
- * upscaler (x2 / x4). All modes fastwan.dev offers on device.
+ * upscaler (x2). iPhone support matrix only (exactly the fastwan.dev
+ * mobile matrix): clip 480x272 17/33f attention auto; long 320x192
+ * 165/321/477f (cache 12) and 480x272 165/321f (cache 9), sink 3,
+ * half-KV locked on; upscale off/x2; f16 kernels off. Outside-matrix
+ * configs are rejected with a clear error at every layer.
  *
  * Threading: fw_engine_create / fw_engine_generate / fw_engine_destroy are
  * blocking and must be called from a background thread/queue, never the main
@@ -152,7 +156,7 @@ void *fw_engine_create2(const char *dit_path, const char *tae_path,
  * Generate one clip. See the header comment for the embedding shape,
  * geometry rules, callback and cancellation contracts. progress_cb and
  * frame_cb may be NULL. Returns FW_OK (0) on success. This legacy entry
- * point is dense attention with no upscale.
+ * point is auto attention (dense at matrix lengths) with no upscale.
  */
 int fw_engine_generate(void *handle, const uint16_t *embeds_f16,
                        size_t embeds_len, uint32_t seq_len, uint64_t seed,
@@ -193,6 +197,18 @@ int fw_engine_generate_long(void *handle, const uint16_t *embeds_f16,
 
 /* Free an engine from fw_engine_create. NULL is a no-op. Do not call while
  * a generation on the same handle is in flight. */
+/*
+ * One-line diagnostics for a config (adapter/backend, limits, kv_caps,
+ * fault state, preflight memory estimate at the cache size the GPU
+ * actually supports), written NUL-terminated into out_buf. Allocates
+ * no generation buffers. long_mode != 0 selects the long estimate.
+ */
+int fw_engine_diagnostics(void *handle, int long_mode,
+                          uint32_t width, uint32_t height, uint32_t frames,
+                          uint32_t cache_frames,
+                          char *out_buf, size_t out_len,
+                          char *err_buf, size_t err_len);
+
 void fw_engine_destroy(void *handle);
 
 #ifdef __cplusplus

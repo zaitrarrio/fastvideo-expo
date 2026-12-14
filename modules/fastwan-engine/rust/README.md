@@ -9,16 +9,72 @@ with no credentials). The Swift side downloads the weights, parses the
 gallery embedding file, calls this library on a background queue, receives
 packed RGB8 frames, and encodes the MP4. Nothing here does networking.
 
-All fastwan.dev on-device modes: **clip** (3-step DMD, f4/i8/f16,
-832×480 / 480×832 / 640×352 / 480×272, 81/49/33/17f, attention
-auto/dense/vsa), **long causal Self-Forcing** (sf4/si8/sf16,
-320×192 / 480×272 / 640×352, 165/321/477/969f = 9 + 12k, KV cache,
-Stop keeps the partial video), and **Real-ESRGAN upscale ×2/×4**
-(realesr-animevideov3, streamed one frame at a time). Advanced flags:
-f16 kernels off/on/attn-only, half-KV. Exclusions: local-engine/server
-modes, decode-only latents, self-test/bench diagnostics, Save PNG/WebM,
-MemRoPE/History-Forcing (no manifest variant), negative/CFG/i2v,
-re-prompt/extend — none exist in this engine/manifest.
+**iPhone support matrix only** (exactly the fastwan.dev mobile matrix;
+desktop ranges are rejected with a clear error, not warned through):
+
+| Mode | Variant | Sizes | Lengths | Cache / other |
+|---|---|---|---|---|
+| Clip (FastWan, 3-step DMD) | f4 only | 480×272 | 17/33 frames | attention auto (=dense), f16 off, half-KV n/a |
+| Long (SFwan, Self-Forcing causal) | sf4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
+| Long (SFwan) | sf4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
+| Upscale (both modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
+
+Exclusions: local-engine/server modes, decode-only latents,
+self-test/bench diagnostics, Save PNG/WebM, MemRoPE/History-Forcing
+(no manifest variant), negative/CFG/i2v, re-prompt/extend, LongLive
+(no published weights for this engine, non-commercial licence, no
+LoRA loader/preset in fastwan-rs; on-device long is Self-Forcing).
+
+## SFwan crash analysis (build 8) — proven vs inferred
+
+**Not claimed fixed until a phone retest passes.** This change adds
+guardrails (matrix + clamping + native rejection), error surfacing, and
+diagnostics; the root cause on hardware is still to be confirmed.
+
+Proven (from code/audit):
+
+- No FFI mismatch; `catch_unwind` covers `generate_long`; Swift handles
+  errors. A native crash is therefore not an ABI/marshalling bug.
+- TS defects: `halfKv` was sent in clip mode (validation throw with
+  defaults), `attention` leaked clip → long (throw), and persisted
+  settings were restored unvalidated. All three are fixed (strip
+  irrelevant options; clamp persisted settings into the matrix).
+- Build 8 shipped desktop ranges (i8/f16/si8/sf16, 832×480,
+  640×352, 969f, ×4, f16 kernels, half-KV off) with warnings only.
+  Those are now disabled in the UI with reasons and rejected by the TS
+  bridge, Swift, and Rust.
+- In pinned fastwan-wgpu (rev e04cd14), uncaptured-error and
+  device-lost handlers are installed **only on wasm32**; `fault()`
+  documents "browser only; natively wgpu panics", and readback uses
+  `expect()`. The app now checks `fault()` after every step/block
+  (future-proofing; natively it is always `None` today), surfaces panic
+  payloads through the C ABI instead of a generic string, and cannot
+  install its own handlers because fastwan-wgpu does not expose the
+  device/queue. Fixing that properly needs an upstream fastwan-rs
+  change (not done here; no upstream push).
+- Half-KV silently did not engage if workgroup storage < 28,160 B
+  (flash3 shared-memory requirement), doubling the cache. The engine
+  now refuses before allocating, with kv_caps + the f32 estimate in
+  the error, instead of silently doubling.
+
+Inferred (ranked, needs phone evidence):
+
+1. Native wgpu uncaptured error / device-lost panic or abort in the
+   causal-only shaders (`kv_store`, `flash3_kv`) first compiled in long
+   mode via wgpu→Metal on iOS — never phone-verified.
+2. Jetsam: smallest sf4 long config is ≳1.7 GB resident by estimate
+   (weights 0.84 + half-KV cache 0.53 @320×192 + cross-K/V 0.19 +
+   workspace/decode); build 8's 480×272 default was ≳2.1 GB, with no
+   increased-memory entitlement. The entitlement
+   (`com.apple.developer.kernel.increased-memory-limit`) is now
+   requested in `app.json`; if signing rejects it, that is a
+   credential/profile gate, not a code fix.
+3. Causal shader compile failure on the phone's Metal driver.
+
+Diagnostics: the on-device panel shows the matrix selection, cache
+shape, and memory estimate, plus the native diagnostics line (adapter,
+limits, kv_caps, fault, estimate) emitted before generation allocates
+and persisted across relaunch — read it back after any crash.
 
 ## Route chosen: native wgpu (wgpu → Metal on iOS), no upstream patch
 
@@ -74,6 +130,8 @@ int fw_engine_generate2(handle, embeds, len, seq, seed, w, h, frames,
 int fw_engine_generate_long(handle, embeds, len, seq, seed, w, h, frames,
                             cache_frames, sink_frames, half_kv, upscale,
                             ctx, progress, frame, cancel, err, err_len);
+int fw_engine_diagnostics(handle, long_mode, w, h, frames, cache_frames,
+                          out, out_len, err, err_len);
 void fw_engine_destroy(void *handle);
 ```
 
@@ -140,9 +198,9 @@ Confirmed from `fastwan-web`'s `read_embeds` + `WanConfig::fastwan_1_3b`
 | TAEHV chunk | 1 latent frame (clip); 1 block = 3 latent frames (long, from device latent) | Halves clip decoder peak vs 2; chunking does not change frames (MemBlock state carries across). |
 | Buffer pool | `trim_pool()` after each run | Frees recycled activation buffers between runs. |
 | Binding check | `plan().largest_binding` (+ cache layer / upscale frame) vs device `max_binding()` | Refuses un-bindable sizes before denoising, with the limits in the error. |
-| f16 math kernels | off by default; on / attn-only selectable | Weights are still f16/quantized; only the optional `shader-f16` math path is off until measured on device. |
-| Attention (clip) | auto by default; dense / vsa selectable | Auto = VSA 0.8 only ≥81f on a VSA checkpoint. Legacy entry point stays dense. |
-| Half-KV (long) | caller option, UI default on | 16-bit K/V cache halves cache memory where the backend supports it. |
+| f16 math kernels | off only (matrix; create rejects otherwise) | Weights are still f16/quantized; the optional `shader-f16` math path stays off until phone-verified. |
+| Attention (clip) | auto only (matrix) | Auto resolves to dense at 17/33f, including via the legacy entry point. |
+| Half-KV (long) | locked on; refusal if kv_caps says unavailable | 16-bit K/V cache halves cache memory. Silent f32 fallback (double memory) is refused pre-allocation with the estimate. |
 | Upscale batch | 1 frame | Web mobile batch; bounds upscale memory by one frame at any length. |
 
 ## Building the staticlib for iOS
@@ -203,7 +261,7 @@ cargo build --release --target aarch64-apple-ios   # on a Mac / EAS worker
 ```
 
 Then: link into the Expo module, load real weights on a phone, generate
-clip + long from a gallery embedding (with and without ×2/×4 upscale,
+clip + long from a gallery embedding (sf4 320×192×165 upscale off first, then step up; with/without ×2 upscale,
 and a stopped long run), and compare against the web engine's output
 for the same seed/embedding. **On-device generation is not claimed
 working until that phone check passes.**
@@ -218,9 +276,9 @@ working until that phone check passes.**
   device, not defaults to flip blind.
 - Cancellation granularity is one DMD step / TAEHV chunk (clip) or one
   causal block (long — by design, so Stop keeps whole blocks).
-- Peak memory on device is unmeasured, especially i8/f16/si8/sf16
-  variants (not phone-flagged), 832×480, and ×4 upscale; the mobile
-  settings above are the web engine's proven phone settings, but native
-  iOS jetsam limits are the real test.
+- Peak memory on device is unmeasured; the preflight estimate is a
+  floor (smallest long config ≳1.7 GB). Native iOS jetsam limits and
+  the increased-memory entitlement are the real test — phone retest
+  required, starting sf4 320×192×165 upscale off.
 - One engine handle is not thread-safe for concurrent generation; the
   Swift side serializes on one queue.

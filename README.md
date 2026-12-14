@@ -19,8 +19,7 @@ partial video; there is no re-prompt/extend. fastwan-rs causal mode runs the
 Self-Forcing checkpoint (GPU-verified coherent Dec 3, 2026, 9/9 causal
 configs).
 
-**FastWan and SFwan generate on device by default** (see below); H3, LTX-2.5
-and LongLive run on **remote GPU** (FastVideo Studio → RunPod serverless or a
+**FastWan and SFwan generate on device by default** (see below); H3 and LTX-2.5 run on **remote GPU**; LongLive is unavailable (see below) (FastVideo Studio → RunPod serverless or a
 rented pod) — their DiT weights/VRAM far exceed an iPhone. FastWan and SFwan
 also keep a Remote (Studio) mode toggle. Model sizes in the app are **DiT-only**: text
 encoding is served by the text-encoder service
@@ -34,23 +33,78 @@ default. On-device generation runs locally via the `fastwan-engine` native
 module (`modules/fastwan-engine`, Rust core over fastwan-rs native wgpu →
 Metal), mirroring every mode fastwan.dev offers on device:
 
-| Mode | Variants (DiT download) | Sizes | Lengths | Notes |
+| Mode | Variant | Sizes | Lengths | Cache / other |
 |---|---|---|---|---|
-| Clip (FastWan, 3-step DMD) | f4 877,080,928 B · i8 1,562,717,184 B · f16 2,979,733,280 B | 832×480, 480×832, 640×352, 480×272 | 81/49/33/17 frames | Attention auto (VSA 0.8 only ≥81f) / dense / vsa; Cancel discards |
-| Long (SFwan, Self-Forcing causal) | sf4 837,162,584 B · si8 1,489,624,408 B · sf16 2,838,076,944 B | 320×192, 480×272, 640×352 | 165/321/477/969 frames (9 + 12k) | 3 latent frames/block, 4 forwards/block, KV cache; **Stop keeps the partial video** |
-| Upscale (both modes) | Real-ESRGAN realesr-animevideov3, 2,490,032 B, lazy download | output = size ×2 or ×4 | — | ×2 is the ×4 net + box filter; frames stream to MP4 one at a time |
+| Clip (FastWan, 3-step DMD) | f4 only | 480×272 | 17/33 frames | attention auto (=dense), f16 off, half-KV n/a |
+| Long (SFwan, Self-Forcing causal) | sf4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
+| Long (SFwan) | sf4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
+| Upscale (both modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
 
-Only **f4** and **sf4** carry the manifest's `mobile: true` flag; the other
-variants are offered with a "not phone-flagged" warning, as are ×4 upscale
-(the web version caps phones at ×2 for playback-window memory; native
-streaming to MP4 bounds memory by one frame, but ×4 is still the heaviest
-option) and 832×480. Advanced options expose the web engine's hidden flags:
-f16 kernels off/on/attention-only, clip attention, long half-KV. Seed has a
-dice/random button. Selections persist in settings; history records
-mode/variant/size/length/upscale (and stopped-partial). Progress streams
-into the same result flow as remote jobs: playback, save to camera roll,
-share, history (marked ON-DEVICE, never demo). Demo mode never applies to
-on-device generation — it is real local generation or an honest error/gate.
+Unsupported options are **disabled in the UI with reason text** (variant,
+size, frames, upscale, attention, f16, half-KV), changing one control
+re-validates/clamps dependent controls (480×272 clamps 477f → 321f),
+persisted build-8 settings clamp into the matrix on load, and the TS
+bridge, Swift, and Rust each reject outside-matrix configs with a clear
+error. Safest defaults: clip f4 480×272×33; long sf4 320×192×165,
+upscale off, half-KV on, f16 off. The single source of truth is
+`src/supportMatrix.ts` (unit-tested: every disabled combination +
+clamping). LongLive's card is selectable and honest: on-device disabled
+(weights not converted/published for this engine yet, non-commercial
+licence; on-device long is Self-Forcing), remote labelled `cli_only` /
+not job-enabled (verified against the live Studio catalog), with an
+"Open SFwan long (Self-Forcing) instead" button. SF weights are never
+labelled LongLive.
+
+## SFwan crash analysis (build 8) — proven vs inferred
+
+**Not claimed fixed until a phone retest passes.** This change adds
+guardrails (matrix + clamping + native rejection), error surfacing, and
+diagnostics; the root cause on hardware is still to be confirmed.
+
+Proven (from code/audit):
+
+- No FFI mismatch; `catch_unwind` covers `generate_long`; Swift handles
+  errors. A native crash is therefore not an ABI/marshalling bug.
+- TS defects: `halfKv` was sent in clip mode (validation throw with
+  defaults), `attention` leaked clip → long (throw), and persisted
+  settings were restored unvalidated. All three are fixed (strip
+  irrelevant options; clamp persisted settings into the matrix).
+- Build 8 shipped desktop ranges (i8/f16/si8/sf16, 832×480,
+  640×352, 969f, ×4, f16 kernels, half-KV off) with warnings only.
+  Those are now disabled in the UI with reasons and rejected by the TS
+  bridge, Swift, and Rust.
+- In pinned fastwan-wgpu (rev e04cd14), uncaptured-error and
+  device-lost handlers are installed **only on wasm32**; `fault()`
+  documents "browser only; natively wgpu panics", and readback uses
+  `expect()`. The app now checks `fault()` after every step/block
+  (future-proofing; natively it is always `None` today), surfaces panic
+  payloads through the C ABI instead of a generic string, and cannot
+  install its own handlers because fastwan-wgpu does not expose the
+  device/queue. Fixing that properly needs an upstream fastwan-rs
+  change (not done here; no upstream push).
+- Half-KV silently did not engage if workgroup storage < 28,160 B
+  (flash3 shared-memory requirement), doubling the cache. The engine
+  now refuses before allocating, with kv_caps + the f32 estimate in
+  the error, instead of silently doubling.
+
+Inferred (ranked, needs phone evidence):
+
+1. Native wgpu uncaptured error / device-lost panic or abort in the
+   causal-only shaders (`kv_store`, `flash3_kv`) first compiled in long
+   mode via wgpu→Metal on iOS — never phone-verified.
+2. Jetsam: smallest sf4 long config is ≳1.7 GB resident by estimate
+   (weights 0.84 + half-KV cache 0.53 @320×192 + cross-K/V 0.19 +
+   workspace/decode); build 8's 480×272 default was ≳2.1 GB, with no
+   increased-memory entitlement. The entitlement
+   (`com.apple.developer.kernel.increased-memory-limit`) is now
+   requested in `app.json`; if signing rejects it, that is a
+   credential/profile gate, not a code fix.
+3. Causal shader compile failure on the phone's Metal driver.
+
+Diagnostics: the on-device panel shows the matrix selection, cache
+shape, and memory estimate, plus the native diagnostics line (adapter,
+limits, kv_caps, fault, estimate) emitted before generation allocates
+and persisted across relaunch — read it back after any crash.
 
 **Weights download.** Per selected variant: the DiT file above + TAEHV
 (22,642,902 B) + gallery embeds, plus the 2.49 MB upscaler when upscale is
@@ -94,10 +148,11 @@ on device. Two prompt sources:
   in either mode, upscaling, playback of locally generated files, and
   cancel/stop all need a dev build on a real iPhone.
 
-JS logic lives in `src/ondevice.ts` (defensive native-bridge adapter, mode
-constants/warnings, weights UI state, generate gating, encoder
-request/response parsing) with node tests in `tests/ondevice.test.mjs`
-(mock bridge; no native module needed).
+JS logic lives in `src/supportMatrix.ts` (iPhone matrix, clamping,
+memory estimate) and `src/ondevice.ts` (defensive native-bridge adapter,
+weights UI state, generate gating, encoder request/response parsing)
+with node tests in `tests/supportMatrix.test.mjs` +
+`tests/ondevice.test.mjs` (mock bridge; no native module needed).
 
 ## Endpoint contract (FastVideo Studio)
 

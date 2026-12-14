@@ -31,6 +31,8 @@ struct FastwanGenerateResult {
   var framesWritten: Int
   /// Long mode: Stop ended the run early; videoUri is the partial video.
   var stopped: Bool
+  /// Native diagnostics line (adapter limits, kv_caps, memory estimate).
+  var diagnostics: String = ""
 }
 
 struct FastwanGalleryPrompt {
@@ -324,6 +326,16 @@ final class FastwanEngineCore {
     ])
   }
 
+  /// Diagnostics are always emitted (never throttled away): they are the
+  /// phone-test evidence for adapter limits / kv_caps / memory estimate.
+  func emitDiagnostics(_ diagnostics: String) {
+    eventSink("onGenerateProgress", [
+      "phase": "diagnostics",
+      "fraction": 0.0,
+      "diagnostics": diagnostics,
+    ])
+  }
+
   // MARK: - prepareWeights
 
   func prepareWeights(
@@ -364,6 +376,11 @@ final class FastwanEngineCore {
     guard Self.variantFiles[variant] != nil else {
       throw FastwanError.message(
         "Unknown FastWan variant '\(variant)' (expected f4/i8/f16/sf4/si8/sf16)")
+    }
+    guard variant == "f4" || variant == "sf4" else {
+      throw FastwanError.message(
+        "variant \(variant) is not in the verified iPhone matrix (only f4/sf4); "
+          + "refusing to download it")
     }
     try ensureDirectories()
     emitWeightsProgress(phase: "manifest", downloaded: 0, total: 1, force: true)

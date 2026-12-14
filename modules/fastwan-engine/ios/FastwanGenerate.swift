@@ -123,50 +123,68 @@ extension FastwanEngineCore {
         "variant \(options.variant) is a \(variantInfo.causal ? "long" : "clip") checkpoint "
           + "and cannot run in \(options.mode) mode")
     }
-    guard [0, 2, 4].contains(options.upscale) else {
-      throw FastwanError.message("upscale must be 0, 2, or 4, got \(options.upscale)")
-    }
-    let attentionCode: Int32
-    switch options.attention {
-    case "auto": attentionCode = 0
-    case "dense": attentionCode = 1
-    case "vsa": attentionCode = 2
-    default:
+    // iPhone support matrix (mirror of src/supportMatrix.ts; every layer
+    // validates independently). Irrelevant cross-mode options are ignored,
+    // never thrown on: halfKv in clip / attention in long leaking across
+    // modes was a proven build-8 defect.
+    guard options.variant == (isLong ? "sf4" : "f4") else {
       throw FastwanError.message(
-        "attention must be 'auto', 'dense', or 'vsa', got '\(options.attention)'")
+        "variant \(options.variant) is not in the verified iPhone matrix "
+          + "(only \(isLong ? "sf4" : "f4") for \(options.mode); other variants are "
+          + "not phone-flagged and risk out-of-memory crashes)")
     }
-    if isLong && options.attention != "auto" {
-      throw FastwanError.message("attention applies to clip mode only (the causal path is dense)")
-    }
-    let f16Code: Int32
-    switch options.f16Mode {
-    case "off": f16Code = 0
-    case "on": f16Code = 1
-    case "attn-only": f16Code = 2
-    default:
+    guard [0, 2].contains(options.upscale) else {
       throw FastwanError.message(
-        "f16Mode must be 'off', 'on', or 'attn-only', got '\(options.f16Mode)'")
+        "upscale must be 0 or 2 on iPhone (x4 is outside the verified matrix), "
+          + "got \(options.upscale)")
     }
-    // Engine geometry rules (rust/include/fastwan_engine.h): multiples of
-    // 16. Clip: frames = 4n+1, steps fixed at 3 (the DMD schedule).
-    // Long: frames = 9 + 12k within 9..969, 4 forwards/block.
-    guard options.width % 16 == 0, options.height % 16 == 0 else {
+    let attentionCode: Int32 = 0 // auto; long ignores attention entirely
+    if !isLong && options.attention != "auto" {
       throw FastwanError.message(
-        "width and height must be multiples of 16, got \(options.width)x\(options.height)")
+        "attention must be 'auto' on iPhone (auto resolves to dense at 17/33 frames), "
+          + "got '\(options.attention)'")
     }
+    let f16Code: Int32 = 0 // off
+    guard options.f16Mode == "off" else {
+      throw FastwanError.message(
+        "f16Mode must be 'off' on iPhone, got '\(options.f16Mode)'")
+    }
+    if isLong && !options.halfKv {
+      throw FastwanError.message(
+        "halfKv is locked on for long mode on iPhone "
+          + "(an f32 K/V cache would double cache memory)")
+    }
+    // iPhone matrix geometry. Clip: 480x272, 17/33f, steps fixed at 3.
+    // Long: 320x192 165/321/477f or 480x272 165/321f, 4 forwards/block.
     if isLong {
-      guard options.frames >= 9, options.frames <= 969, (options.frames - 9) % 12 == 0 else {
+      let supportedFrames: [Int]
+      switch (options.width, options.height) {
+      case (320, 192): supportedFrames = [165, 321, 477]
+      case (480, 272): supportedFrames = [165, 321]
+      default:
         throw FastwanError.message(
-          "long-mode frames must be 9 + 12k within 9..969 (e.g. 165, 321, 477, 969), "
-            + "got \(options.frames)")
+          "\(options.width)x\(options.height) is not a supported iPhone long size "
+            + "(supported: 320x192, 480x272)")
+      }
+      guard supportedFrames.contains(options.frames) else {
+        throw FastwanError.message(
+          "\(options.frames) frames is not supported at "
+            + "\(options.width)x\(options.height) on iPhone "
+            + "(supported: \(supportedFrames.map(String.init).joined(separator: "/")))")
       }
       guard options.steps == 4 else {
         throw FastwanError.message(
           "steps must be 4 in long mode (4 forwards/block), got \(options.steps)")
       }
     } else {
-      guard options.frames % 4 == 1 else {
-        throw FastwanError.message("frames must be 4n+1 (e.g. 33, 49), got \(options.frames)")
+      guard options.width == 480, options.height == 272 else {
+        throw FastwanError.message(
+          "\(options.width)x\(options.height) is not a supported iPhone clip size "
+            + "(supported: 480x272)")
+      }
+      guard [17, 33].contains(options.frames) else {
+        throw FastwanError.message(
+          "\(options.frames) frames is not supported at 480x272 on iPhone (supported: 17/33)")
       }
       guard options.steps == 3 else {
         throw FastwanError.message(
@@ -278,6 +296,29 @@ extension FastwanEngineCore {
     }
     defer { fw_engine_destroy(engine) }
 
+    // Preflight diagnostics before any generation buffer is allocated:
+    // adapter limits, kv_caps, fault state, memory estimate. Emitted as
+    // its own event so the panel can show/persist it even if the run
+    // then crashes (jetsam/GPU) -- that is the phone-test evidence.
+    let cacheFramesForDiagnostics: UInt32 =
+      isLong ? (options.width * options.height <= 320 * 192 ? 12 : 9) : 0
+    var diagBuf = [CChar](repeating: 0, count: 2048)
+    var diagErrBuf = [CChar](repeating: 0, count: 1024)
+    let diagCode: Int32 = diagBuf.withUnsafeMutableBufferPointer { diagPointer in
+      diagErrBuf.withUnsafeMutableBufferPointer { diagErrPointer in
+        fw_engine_diagnostics(
+          engine, isLong ? 1 : 0,
+          UInt32(options.width), UInt32(options.height), UInt32(options.frames),
+          cacheFramesForDiagnostics,
+          diagPointer.baseAddress, diagPointer.count,
+          diagErrPointer.baseAddress, diagErrPointer.count)
+      }
+    }
+    let diagnostics = diagCode == 0 && diagBuf[0] != 0
+      ? String(cString: diagBuf)
+      : "diagnostics unavailable (code \(diagCode))"
+    emitDiagnostics(diagnostics)
+
     // Long-mode K/V cache (mobile, mirroring fastwan-web): half-KV is the
     // caller's option (default on in the UI); cache 12 latent frames at
     // 320x192, 9 at larger sizes (480x272 and 640x352), sink 3.
@@ -377,6 +418,7 @@ extension FastwanEngineCore {
     return FastwanGenerateResult(
       videoUri: outputURL.absoluteString,
       framesWritten: encoder.framesWritten,
-      stopped: stopped)
+      stopped: stopped,
+      diagnostics: diagnostics)
   }
 }

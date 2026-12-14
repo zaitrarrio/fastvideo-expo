@@ -9,7 +9,7 @@
 //! there is no async plumbing, and cancellation/progress/frame delivery
 //! are plain callbacks between DMD steps, TAEHV chunks, and causal
 //! blocks. The v1 symbols (`fw_engine_create` / `fw_engine_generate`)
-//! remain as wrappers with their historical behaviour (dense attention,
+//! remain as wrappers (auto attention = dense at matrix lengths,
 //! no upscale, f16 kernels off).
 
 use fastwan_core::{
@@ -72,6 +72,9 @@ pub struct Engine {
     up: Option<Upscaler<Wgpu>>,
     cfg: WanConfig,
     tcfg: TaeConfig,
+    /// On-disk weights bytes (DiT + TAE + upscaler when loaded), for the
+    /// preflight memory estimate. File bytes are the resident proxy.
+    weights_bytes: u64,
 }
 
 type ProgressCb = Option<extern "C" fn(*mut c_void, f32, *const c_char)>;
@@ -102,6 +105,193 @@ impl Callbacks {
             cb(self.ctx, rgb.as_ptr(), width, height, index);
         }
     }
+}
+
+// ---------- iPhone support matrix (defense in depth) ----------
+//
+// Exactly the fastwan.dev mobile matrix, mirroring the app's
+// src/supportMatrix.ts. Each layer (TS UI, TS bridge, Swift, Rust)
+// validates independently and rejects outside-matrix configs with a
+// clear error instead of crashing in wgpu/Metal or jetsam. Widening
+// requires phone verification first.
+
+/// Clip matrix: f4 (variant enforced in Swift/TS), 480x272, 17/33f,
+/// attention auto, upscale off/x2, f16 off (enforced at create).
+fn validate_matrix_clip(
+    width: u32,
+    height: u32,
+    frames: u32,
+    attention: c_int,
+    upscale: c_int,
+) -> Result<(), String> {
+    if (width, height) != (480, 272) {
+        return Err(format!(
+            "{width}x{height} is not a supported iPhone clip size (supported: 480x272)"
+        ));
+    }
+    if ![17, 33].contains(&frames) {
+        return Err(format!(
+            "{frames} frames is not supported at 480x272 on iPhone (supported: 17/33)"
+        ));
+    }
+    if attention != 0 {
+        return Err(
+            "attention must be auto on iPhone (auto resolves to dense at 17/33 frames)".into(),
+        );
+    }
+    validate_upscale(upscale)?;
+    Ok(())
+}
+
+/// Long matrix: sf4 (variant enforced in Swift/TS), 320x192
+/// 165/321/477f cache 12, 480x272 165/321f cache 9, sink 3, half-KV
+/// locked on, upscale off/x2, f16 off (enforced at create).
+fn validate_matrix_long(
+    width: u32,
+    height: u32,
+    frames: u32,
+    cache_frames: u32,
+    sink_frames: u32,
+    half_kv: c_int,
+    upscale: c_int,
+) -> Result<(), String> {
+    let (supported_frames, supported_cache): (&[u32], u32) = match (width, height) {
+        (320, 192) => (&[165, 321, 477], 12),
+        (480, 272) => (&[165, 321], 9),
+        _ => {
+            return Err(format!(
+                "{width}x{height} is not a supported iPhone long size \
+                 (supported: 320x192, 480x272)"
+            ))
+        }
+    };
+    if !supported_frames.contains(&frames) {
+        return Err(format!(
+            "{frames} frames is not supported at {width}x{height} on iPhone \
+             (supported: {})",
+            supported_frames
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    }
+    let cache = if cache_frames == 0 {
+        DEFAULT_CACHE_FRAMES
+    } else {
+        cache_frames
+    };
+    if cache != supported_cache {
+        return Err(format!(
+            "cache_frames {cache} is not the iPhone matrix cache for {width}x{height} \
+             ({supported_cache} latent frames)"
+        ));
+    }
+    if sink_frames != 3 {
+        return Err(format!(
+            "sink_frames {sink_frames} is not the iPhone matrix sink (3)"
+        ));
+    }
+    if half_kv == 0 {
+        return Err(
+            "half_kv is locked on for long mode on iPhone \
+             (an f32 K/V cache would double cache memory)"
+                .into(),
+        );
+    }
+    validate_upscale(upscale)?;
+    Ok(())
+}
+
+/// Resident-memory estimate for a matrix config, mirroring the TS
+/// estimate (src/supportMatrix.ts): weights file bytes + K/V cache at
+/// its actual half/full size + cross-attention K/V + DiT workspace +
+/// TAEHV decode peak. An estimate/floor, not a measurement: buffer
+/// pool reuse, encoder buffers and the app itself add more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryEstimate {
+    weights_bytes: u64,
+    kv_cache_bytes: u64,
+    cross_kv_bytes: u64,
+    workspace_bytes: u64,
+    total_bytes: u64,
+}
+
+fn estimate_memory(
+    long: bool,
+    width: u32,
+    height: u32,
+    frames: u32,
+    cache_frames: u32,
+    half_kv_actual: bool,
+    weights_bytes: u64,
+) -> MemoryEstimate {
+    // Wan2.1-T2V-1.3B shape (WanConfig::fastwan_1_3b).
+    let (layers, dim, head_dim, ffn_dim, text_len) = (30u64, 1536u64, 128u64, 8960u64, 512u64);
+    let (lh, lw) = ((height / 8) as u64, (width / 8) as u64);
+    let tokens_per_frame = (lh / 2) * (lw / 2);
+    let kv_cache_bytes = if long {
+        layers * 2 * cache_frames as u64 * tokens_per_frame * dim
+            * if half_kv_actual { 2 } else { 4 }
+    } else {
+        0
+    };
+    let cross_kv_bytes = layers * 2 * text_len * dim * 4;
+    let latent_frames = if long {
+        LONG_BLOCK_LATENT_FRAMES as u64
+    } else {
+        ((frames - 1) / 4 + 1) as u64
+    };
+    let tokens = latent_frames * tokens_per_frame;
+    let ffn_chunk = tokens.min(MOBILE_FFN_CHUNK as u64);
+    let dit_elems = 10 * tokens * dim
+        + ffn_chunk * ffn_dim
+        + tokens * 64
+        + 3 * 16 * latent_frames * lh * lw;
+    let dit_bytes = dit_elems * 4 + tokens * head_dim * 4;
+    // TAEHV decode peak (widths [256,128,64,64], tgrow [1,2,2]):
+    // clip decodes 1 latent frame/chunk, long one 3-frame block.
+    let chunk = if long { 3u64 } else { 1 };
+    let px = lh * lw;
+    let (s0, s1, s2) = (chunk * 256 * px, chunk * 128 * 4 * px, chunk * 2 * 64 * 16 * px);
+    let out = chunk * 4 * 64 * 64 * px;
+    let decode_bytes = (5 * s0).max(5 * s1).max(5 * s2).max(s2 + 2 * out) * 4;
+    // Long keeps the rollout workspace resident while decoding.
+    let workspace_bytes = if long {
+        dit_bytes + decode_bytes
+    } else {
+        dit_bytes.max(decode_bytes)
+    };
+    MemoryEstimate {
+        weights_bytes,
+        kv_cache_bytes,
+        cross_kv_bytes,
+        workspace_bytes,
+        total_bytes: weights_bytes + kv_cache_bytes + cross_kv_bytes + workspace_bytes,
+    }
+}
+
+fn format_estimate(est: &MemoryEstimate, long: bool, cache_frames: u32, half: bool) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    let kv = if long {
+        format!(
+            "K/V cache {:.2} GB ({} latent frames, {}) + ",
+            gb(est.kv_cache_bytes),
+            cache_frames,
+            if half { "half-KV" } else { "f32, half-KV unavailable" }
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "est. resident >={:.2} GB = weights {:.2} GB + {}cross-K/V {:.2} GB + \
+         workspace/decode {:.2} GB",
+        gb(est.total_bytes),
+        gb(est.weights_bytes),
+        kv,
+        gb(est.cross_kv_bytes),
+        gb(est.workspace_bytes)
+    )
 }
 
 /// Validate the embedding arguments; returns the row count on success.
@@ -179,15 +369,14 @@ fn validate_attention(attention: c_int) -> Result<Option<Attention>, String> {
     }
 }
 
-/// Upscale selector: 0 = off, 2 or 4 = Real-ESRGAN output scale
-/// (x2 is the x4 network plus a 2x2 box filter).
+/// Upscale selector, iPhone matrix: 0 = off, 2 = Real-ESRGAN x2 (the
+/// x4 network plus a 2x2 box filter). x4 is outside the matrix.
 fn validate_upscale(upscale: c_int) -> Result<u32, String> {
     match upscale {
         0 => Ok(0),
         2 => Ok(2),
-        4 => Ok(4),
         other => Err(format!(
-            "upscale {other} is not supported (0 = off, 2, or 4)"
+            "upscale {other} is not in the verified iPhone matrix (0 = off, 2 only)"
         )),
     }
 }
@@ -266,6 +455,12 @@ impl Engine {
         f16_mode: c_int,
     ) -> Result<Self, String> {
         let (f16, f16_attn_only) = validate_f16_mode(f16_mode)?;
+        if f16_mode != 0 {
+            return Err(
+                "f16 kernels are not in the verified iPhone matrix (f16_mode must be 0/off)"
+                    .into(),
+            );
+        }
         let cfg = WanConfig::fastwan_1_3b();
         debug_assert_eq!((cfg.text_dim, cfg.text_len), (TEXT_DIM, TEXT_LEN));
         let tcfg = TaeConfig::from_file_name(&tae_path.to_string_lossy())
@@ -339,6 +534,15 @@ impl Engine {
         };
 
         be.sync();
+        if let Some(fault) = be.fault() {
+            return Err(format!("GPU fault while loading weights: {fault}"));
+        }
+        let file_bytes = |path: &Path| {
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        };
+        let weights_bytes = file_bytes(dit_path)
+            + file_bytes(tae_path)
+            + upscaler_path.map(file_bytes).unwrap_or(0);
         Ok(Self {
             be,
             dit,
@@ -346,7 +550,72 @@ impl Engine {
             up,
             cfg,
             tcfg,
+            weights_bytes,
         })
+    }
+
+    /// Convert a recorded GPU fault into an engine error. NOTE: in the
+    /// pinned fastwan-wgpu (rev e04cd14) the uncaptured-error and
+    /// device-lost handlers are installed only on wasm32
+    /// (fastwan-wgpu lib.rs, `#[cfg(target_arch = "wasm32")]`), so
+    /// natively `fault()` is always None and wgpu's default handler
+    /// panics instead — those panics are caught at the C ABI boundary
+    /// (catch_unwind) and surfaced with their payload. This check is
+    /// still made after every step/block so an upstream native-handler
+    /// fix is picked up without app changes. The device/queue are not
+    /// exposed by fastwan-wgpu, so the app cannot install its own
+    /// handlers without forking upstream (not done: no upstream push).
+    fn check_fault(&self, stage: &str) -> Result<(), (c_int, String)> {
+        match self.be.fault() {
+            Some(fault) => Err((FW_ERR_ENGINE, format!("GPU fault at {stage}: {fault}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// One-line diagnostics for the phone panel: adapter/backend,
+    /// limits, kv_caps, fault state, and the preflight memory estimate
+    /// at the cache size the GPU actually supports.
+    fn diagnostics(
+        &self,
+        long: bool,
+        width: u32,
+        height: u32,
+        frames: u32,
+        cache_frames: u32,
+    ) -> String {
+        let (strided, can_half) = self.be.kv_caps(self.cfg.head_dim);
+        let cache = if long {
+            if cache_frames == 0 {
+                DEFAULT_CACHE_FRAMES
+            } else {
+                cache_frames
+            }
+        } else {
+            0
+        };
+        let est = estimate_memory(
+            long,
+            width,
+            height,
+            frames,
+            cache,
+            can_half,
+            self.weights_bytes,
+        );
+        format!(
+            "{} | {} | maxBinding {} MiB | kv_caps strided={} half={} | fault={} | {} {}x{} {}f | {}",
+            self.be.name(),
+            self.be.limits_text(),
+            self.be.max_binding() >> 20,
+            strided,
+            can_half,
+            self.be.fault().as_deref().unwrap_or("none recorded"),
+            if long { "long" } else { "clip" },
+            width,
+            height,
+            frames,
+            format_estimate(&est, long, cache, can_half)
+        )
     }
 
     /// Check an upscale request against the loaded upscaler and this
@@ -463,7 +732,11 @@ impl Engine {
     ) -> Result<(), (c_int, String)> {
         let invalid = |m: String| (FW_ERR_INVALID_ARGUMENT, m);
         validate_embeds(embeds_f16.len(), seq_len).map_err(invalid)?;
+        // Resolve 0-defaults first so the legacy entry point (0,0,0,0)
+        // lands on the matrix default 480x272x33, then matrix-gate.
         let (g, _steps) = resolve_geometry(width, height, frames, steps).map_err(invalid)?;
+        validate_matrix_clip(g.width as u32, g.height as u32, g.frames as u32, attention, upscale)
+            .map_err(invalid)?;
         let attention = validate_attention(attention).map_err(invalid)?;
         let upscale = validate_upscale(upscale).map_err(invalid)?;
         if matches!(attention, Some(Attention::Vsa { .. })) && !self.dit.has_vsa_gates() {
@@ -506,6 +779,9 @@ impl Engine {
             ));
         }
 
+        let phase_preflight = std::ffi::CString::new("preflight").unwrap();
+        cb.progress(0.0, &phase_preflight);
+        self.check_fault("clip preflight")?;
         let phase_prepare = std::ffi::CString::new("prepare").unwrap();
         let phase_denoise = std::ffi::CString::new("denoise").unwrap();
         let phase_decode = std::ffi::CString::new("decode").unwrap();
@@ -547,6 +823,7 @@ impl Engine {
                 }
                 be.dmd_step(&x, &v, renoise.then_some(&noise), st, sn, n);
                 be.sync();
+                self.check_fault(&format!("clip denoise step {i}"))?;
                 // Denoise is the bulk of the wall time: map it to 0.05..0.85.
                 let done = (i + 1) as f32 / mods.len() as f32;
                 cb.progress(0.05 + 0.80 * done, &phase_denoise);
@@ -582,6 +859,7 @@ impl Engine {
             let (count, h, w) = chunk.dims();
             let rgb = fastwan_core::backend::rgba_to_rgb(&rgba[..count * h * w * 4]);
             self.deliver_frames(&rgb, count, w, h, upscale, &mut delivered, cb);
+            self.check_fault("clip decode")?;
             f0 += nfr;
             let done = delivered as f32 / g.frames as f32;
             cb.progress(0.85 + 0.15 * done.min(1.0), &phase_decode);
@@ -624,11 +902,50 @@ impl Engine {
     ) -> Result<(), (c_int, String)> {
         let invalid = |m: String| (FW_ERR_INVALID_ARGUMENT, m);
         validate_embeds(embeds_f16.len(), seq_len).map_err(invalid)?;
+        validate_matrix_long(
+            width,
+            height,
+            frames,
+            cache_frames,
+            sink_frames,
+            half_kv,
+            upscale,
+        )
+        .map_err(invalid)?;
         let (g, blocks) = resolve_long_geometry(width, height, frames).map_err(invalid)?;
         let (cache_frames, sink_frames) =
             validate_cache(cache_frames, sink_frames).map_err(invalid)?;
         let upscale = validate_upscale(upscale).map_err(invalid)?;
         self.prepare_upscale(upscale, g.width, g.height)?;
+        // Half-KV must actually engage: upstream silently falls back to
+        // an f32 cache (double memory) when kv_caps says no, which is
+        // exactly the jetsam risk the matrix exists to avoid. Refuse
+        // before allocating the cache, with the numbers.
+        let (kv_strided, kv_can_half) = self.be.kv_caps(self.cfg.head_dim);
+        if !kv_can_half || !kv_strided {
+            let est = estimate_memory(
+                true,
+                width,
+                height,
+                frames,
+                cache_frames as u32,
+                false,
+                self.weights_bytes,
+            );
+            return Err((
+                FW_ERR_ENGINE,
+                format!(
+                    "half-KV is unavailable on this GPU (kv_caps strided={kv_strided} \
+                     half={kv_can_half}; flash3 needs >=28160 B workgroup storage): \
+                     refusing to silently allocate the f32 K/V cache. {}. {}",
+                    format_estimate(&est, true, cache_frames as u32, false),
+                    self.be.limits_text()
+                ),
+            ));
+        }
+        let phase_preflight = std::ffi::CString::new("preflight").unwrap();
+        cb.progress(0.0, &phase_preflight);
+        self.check_fault("long preflight")?;
 
         let be = &self.be;
         let mut ccfg = CausalConfig::self_forcing();
@@ -703,6 +1020,7 @@ impl Engine {
             let x = roll
                 .next_block(be, &prompt)
                 .map_err(|e| (FW_ERR_ENGINE, format!("causal block {b}: {e}")))?;
+            self.check_fault(&format!("long block {b}"))?;
             // Decode from the device latent: first block yields 9 pixel
             // frames (3 priming frames trimmed), later blocks 12 each,
             // totalling exactly `frames` = 9 + 12k.
@@ -712,6 +1030,7 @@ impl Engine {
             let (count, h, w) = chunk.dims();
             let rgb = fastwan_core::backend::rgba_to_rgb(&rgba[..count * h * w * 4]);
             self.deliver_frames(&rgb, count, w, h, upscale, &mut delivered, cb);
+            self.check_fault(&format!("long block {b} decode"))?;
             let done = delivered as f32 / g.frames as f32;
             cb.progress(0.01 + 0.98 * done.min(1.0), &phase_block);
         }
@@ -739,6 +1058,19 @@ fn write_err(err_buf: *mut c_char, err_len: usize, msg: &str) {
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf as *mut u8, n);
         *err_buf.add(n) = 0;
+    }
+}
+
+/// Extract a panic payload message so a native wgpu panic (the pinned
+/// fastwan-wgpu installs error handlers only on wasm32; natively wgpu
+/// panics) surfaces its real cause instead of a generic string.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".into()
     }
 }
 
@@ -783,8 +1115,12 @@ fn create_engine(
             write_err(err_buf, err_len, &msg);
             std::ptr::null_mut()
         }
-        Err(_) => {
-            write_err(err_buf, err_len, "panic while creating the engine");
+        Err(payload) => {
+            write_err(
+                err_buf,
+                err_len,
+                &format!("panic while creating the engine: {}", panic_message(&*payload)),
+            );
             std::ptr::null_mut()
         }
     }
@@ -871,8 +1207,12 @@ fn run_generate(
             write_err(err_buf, err_len, &msg);
             code
         }
-        Err(_) => {
-            write_err(err_buf, err_len, "panic during generation");
+        Err(payload) => {
+            write_err(
+                err_buf,
+                err_len,
+                &format!("panic during generation: {}", panic_message(&*payload)),
+            );
             FW_ERR_ENGINE
         }
     }
@@ -911,9 +1251,9 @@ pub extern "C" fn fw_engine_generate(
         err_buf,
         err_len,
         |engine, embeds, cb| {
-            // 1 = dense, 0 = no upscale: the legacy behaviour.
+            // 0 = auto attention (dense at matrix lengths), 0 = no upscale.
             engine.generate_clip(
-                embeds, seq_len, seed, width, height, frames, steps, 1, 0, cb,
+                embeds, seq_len, seed, width, height, frames, steps, 0, 0, cb,
             )
         },
     )
@@ -1023,6 +1363,48 @@ pub extern "C" fn fw_engine_generate_long(
     )
 }
 
+/// See `include/fastwan_engine.h`. Writes the one-line diagnostics
+/// string (adapter, limits, kv_caps, fault, memory estimate) for a
+/// config into `out_buf`. Does not allocate generation buffers.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fw_engine_diagnostics(
+    handle: *mut c_void,
+    long_mode: c_int,
+    width: u32,
+    height: u32,
+    frames: u32,
+    cache_frames: u32,
+    out_buf: *mut c_char,
+    out_len: usize,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if handle.is_null() {
+        write_err(err_buf, err_len, "handle is NULL");
+        return FW_ERR_INVALID_ARGUMENT;
+    }
+    // SAFETY: handle came from fw_engine_create{,2} and is unshared.
+    let engine = unsafe { &*(handle as *const Engine) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.diagnostics(long_mode != 0, width, height, frames, cache_frames)
+    }));
+    match result {
+        Ok(text) => {
+            write_err(out_buf, out_len, &text);
+            FW_OK
+        }
+        Err(payload) => {
+            write_err(
+                err_buf,
+                err_len,
+                &format!("panic in diagnostics: {}", panic_message(&*payload)),
+            );
+            FW_ERR_ENGINE
+        }
+    }
+}
+
 /// See `include/fastwan_engine.h`.
 #[no_mangle]
 pub extern "C" fn fw_engine_destroy(handle: *mut c_void) {
@@ -1098,7 +1480,7 @@ mod tests {
 
         assert_eq!(validate_upscale(0), Ok(0));
         assert_eq!(validate_upscale(2), Ok(2));
-        assert_eq!(validate_upscale(4), Ok(4));
+        assert!(validate_upscale(4).is_err()); // x4 outside the iPhone matrix
         assert!(validate_upscale(1).is_err());
         assert!(validate_upscale(3).is_err());
         assert!(validate_upscale(-2).is_err());
@@ -1125,6 +1507,56 @@ mod tests {
         }
         assert!(resolve_long_geometry(481, 272, 165).is_err());
         assert!(resolve_long_geometry(480, 272, 49).is_err());
+    }
+
+    #[test]
+    fn iphone_matrix_clip_and_long() {
+        // Supported exactly.
+        assert!(validate_matrix_clip(480, 272, 17, 0, 0).is_ok());
+        assert!(validate_matrix_clip(480, 272, 33, 0, 2).is_ok());
+        assert!(validate_matrix_long(320, 192, 165, 12, 3, 1, 0).is_ok());
+        assert!(validate_matrix_long(320, 192, 477, 12, 3, 1, 2).is_ok());
+        assert!(validate_matrix_long(480, 272, 321, 9, 3, 1, 0).is_ok());
+        // Every desktop-range combination is rejected, not warned.
+        for (w, h, f) in [(832, 480, 81), (480, 832, 33), (640, 352, 33), (480, 272, 49), (480, 272, 81)] {
+            assert!(validate_matrix_clip(w, h, f, 0, 0).is_err(), "clip {w}x{h}x{f}");
+        }
+        assert!(validate_matrix_clip(480, 272, 33, 1, 0).is_err()); // dense
+        assert!(validate_matrix_clip(480, 272, 33, 2, 0).is_err()); // vsa
+        assert!(validate_matrix_clip(480, 272, 33, 0, 4).is_err()); // x4
+        for (w, h, f, c) in [
+            (640, 352, 165, 9),
+            (320, 192, 969, 12),
+            (480, 272, 477, 9),
+            (480, 272, 165, 12), // wrong cache for size
+            (320, 192, 165, 9),
+        ] {
+            assert!(validate_matrix_long(w, h, f, c, 3, 1, 0).is_err(), "long {w}x{h}x{f} c{c}");
+        }
+        assert!(validate_matrix_long(320, 192, 165, 12, 0, 1, 0).is_err()); // sink
+        assert!(validate_matrix_long(320, 192, 165, 12, 3, 0, 0).is_err()); // half-kv off
+        assert!(validate_matrix_long(320, 192, 165, 12, 3, 1, 4).is_err()); // x4
+    }
+
+    #[test]
+    fn memory_estimate_matches_audit_numbers() {
+        // Smallest long config: sf4 weights + half-KV cache 0.53 GB +
+        // cross-K/V 0.19 GB; total is a >1.7 GB floor.
+        let weights = 837_162_584 + 22_642_902;
+        let est = estimate_memory(true, 320, 192, 165, 12, true, weights);
+        assert_eq!(est.kv_cache_bytes, 530_841_600);
+        assert_eq!(est.cross_kv_bytes, 188_743_680);
+        assert!(est.total_bytes > 1_700_000_000, "{}", est.total_bytes);
+        // f32 cache doubles exactly.
+        let full = estimate_memory(true, 320, 192, 165, 12, false, weights);
+        assert_eq!(full.kv_cache_bytes, 2 * est.kv_cache_bytes);
+        // 480x272 long cache (9 frames) is larger despite fewer frames.
+        let big = estimate_memory(true, 480, 272, 165, 9, true, weights);
+        assert_eq!(big.kv_cache_bytes, 846_028_800);
+        assert!(big.total_bytes > est.total_bytes);
+        // Clip has no K/V cache.
+        let clip = estimate_memory(false, 480, 272, 33, 0, false, 877_080_928 + 22_642_902);
+        assert_eq!(clip.kv_cache_bytes, 0);
     }
 
     #[test]

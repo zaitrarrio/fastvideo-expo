@@ -59,6 +59,8 @@ export type PrepareWeightsOptions = {
 
 export type GenerateResult = {
   videoUri: string;
+  /** Native diagnostics line (adapter limits, kv_caps, memory estimate). */
+  diagnostics?: string;
   /** Frames actually written (== requested, or fewer for a stopped long run). */
   framesWritten: number;
   /** Long mode only: true when Stop ended the run early and this is the partial video. */
@@ -75,9 +77,11 @@ export type WeightsProgress = {
 };
 
 export type GenerateProgress = {
-  /** Engine phase: 'loading' | 'prepare' | 'denoise' | 'decode' | 'block' | 'encoding' | 'ready'. */
+  /** Engine phase: 'loading' | 'diagnostics' | 'prepare' | 'denoise' | 'decode' | 'block' | 'encoding' | 'ready'. */
   phase: string;
   fraction: number;
+  /** Set on the 'diagnostics' phase: adapter limits, kv_caps, memory estimate. */
+  diagnostics?: string;
 };
 
 export type GalleryPrompt = {
@@ -164,12 +168,18 @@ export async function prepareWeights(
     typeof optionsOrOnProgress === 'function' ? {} : (optionsOrOnProgress ?? {});
   const onProgress =
     typeof optionsOrOnProgress === 'function' ? optionsOrOnProgress : maybeOnProgress;
+  const variant = options.variant ?? 'f4';
+  if (variant !== 'f4' && variant !== 'sf4') {
+    throw new Error(
+      `variant ${variant} is not in the verified iPhone matrix (only f4/sf4); refusing to download it`
+    );
+  }
   const native = requireNative();
   const subscription = onProgress
     ? native.addListener('onWeightsProgress', onProgress)
     : null;
   try {
-    await native.prepareWeights(options.variant ?? 'f4', options.includeUpscaler ?? false);
+    await native.prepareWeights(variant, options.includeUpscaler ?? false);
   } finally {
     subscription?.remove();
   }
@@ -198,9 +208,12 @@ export async function listGallery(): Promise<GalleryPrompt[]> {
 }
 
 /**
- * Generate a video entirely on device: clip (3-step DMD, f4/i8/f16) or
- * long causal Self-Forcing (sf4/si8/sf16, frames 9 + 12k), optionally
- * upscaled x2/x4 with Real-ESRGAN. Exactly one of `galleryId` (from
+ * Generate a video entirely on device, iPhone matrix only: clip (3-step
+ * DMD, f4, 480x272, 17/33f) or long causal Self-Forcing (sf4, 320x192
+ * 165/321/477f or 480x272 165/321f, half-KV on), optionally upscaled x2
+ * with Real-ESRGAN. Unsupported combinations reject with a clear error;
+ * irrelevant cross-mode options (halfKv in clip, attention in long) are
+ * stripped instead of throwing. Exactly one of `galleryId` (from
  * listGallery) or `embedsBase64` (raw little-endian f16, seqLen x 4096;
  * seqLen is derived from the byte length when omitted) must be given.
  * Resolves with a file:// URI to an H.264 MP4 (16 fps) in app storage,

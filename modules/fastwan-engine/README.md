@@ -2,20 +2,85 @@
 
 On-device FastWan2.1-T2V-1.3B (clip) + Self-Forcing Wan2.1-T2V-1.3B
 (long causal) video generation for the FastVideo app, with optional
-Real-ESRGAN ×2/×4 upscaling: a Rust staticlib engine (in `rust/`) driven
+Real-ESRGAN ×2 upscaling: a Rust staticlib engine (in `rust/`) driven
 from Swift through the Expo Modules API, with weights downloaded on
-first use. This mirrors every on-device mode fastwan.dev offers:
+first use. **iPhone support matrix only** — exactly the mobile matrix
+fastwan.dev offers on phones, not desktop ranges:
 
-| Mode | Variants | Sizes | Lengths |
-|---|---|---|---|
-| Clip (3-step DMD) | f4 / i8 / f16 | 832×480, 480×832, 640×352, 480×272 | 81/49/33/17f |
-| Long (Self-Forcing) | sf4 / si8 / sf16 | 320×192, 480×272, 640×352 | 165/321/477/969f (9 + 12k) |
-| Upscale | realesr-animevideov3 (2,490,032 B) | ×2 / ×4 output | streamed frame-by-frame to MP4 |
+| Mode | Variant | Sizes | Lengths | Cache / other |
+|---|---|---|---|---|
+| Clip (FastWan, 3-step DMD) | f4 only | 480×272 | 17/33 frames | attention auto (=dense), f16 off, half-KV n/a |
+| Long (SFwan, Self-Forcing causal) | sf4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
+| Long (SFwan) | sf4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
+| Upscale (both modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
+
+Everything outside the matrix (i8/f16/si8/sf16, other sizes/lengths,
+×4, attention dense/vsa, f16 kernels, half-KV off) is disabled in the
+app UI with reasons, clamped out of persisted settings, and rejected
+by the TS bridge, Swift, and Rust with a clear error. Irrelevant
+cross-mode options (`halfKv` in clip, `attention` in long) are stripped
+instead of throwing (a proven build-8 defect). LongLive is not an
+on-device mode: no weights are published for it in the manifest
+(f4/f16/i8/sf16/si8/sf4 only), its licence is non-commercial, and
+fastwan-rs has no LoRA loader/preset for it; on-device long is
+Self-Forcing and is never labelled LongLive.
+
+## SFwan crash analysis (build 8) — proven vs inferred
+
+**Not claimed fixed until a phone retest passes.** This change adds
+guardrails (matrix + clamping + native rejection), error surfacing, and
+diagnostics; the root cause on hardware is still to be confirmed.
+
+Proven (from code/audit):
+
+- No FFI mismatch; `catch_unwind` covers `generate_long`; Swift handles
+  errors. A native crash is therefore not an ABI/marshalling bug.
+- TS defects: `halfKv` was sent in clip mode (validation throw with
+  defaults), `attention` leaked clip → long (throw), and persisted
+  settings were restored unvalidated. All three are fixed (strip
+  irrelevant options; clamp persisted settings into the matrix).
+- Build 8 shipped desktop ranges (i8/f16/si8/sf16, 832×480,
+  640×352, 969f, ×4, f16 kernels, half-KV off) with warnings only.
+  Those are now disabled in the UI with reasons and rejected by the TS
+  bridge, Swift, and Rust.
+- In pinned fastwan-wgpu (rev e04cd14), uncaptured-error and
+  device-lost handlers are installed **only on wasm32**; `fault()`
+  documents "browser only; natively wgpu panics", and readback uses
+  `expect()`. The app now checks `fault()` after every step/block
+  (future-proofing; natively it is always `None` today), surfaces panic
+  payloads through the C ABI instead of a generic string, and cannot
+  install its own handlers because fastwan-wgpu does not expose the
+  device/queue. Fixing that properly needs an upstream fastwan-rs
+  change (not done here; no upstream push).
+- Half-KV silently did not engage if workgroup storage < 28,160 B
+  (flash3 shared-memory requirement), doubling the cache. The engine
+  now refuses before allocating, with kv_caps + the f32 estimate in
+  the error, instead of silently doubling.
+
+Inferred (ranked, needs phone evidence):
+
+1. Native wgpu uncaptured error / device-lost panic or abort in the
+   causal-only shaders (`kv_store`, `flash3_kv`) first compiled in long
+   mode via wgpu→Metal on iOS — never phone-verified.
+2. Jetsam: smallest sf4 long config is ≳1.7 GB resident by estimate
+   (weights 0.84 + half-KV cache 0.53 @320×192 + cross-K/V 0.19 +
+   workspace/decode); build 8's 480×272 default was ≳2.1 GB, with no
+   increased-memory entitlement. The entitlement
+   (`com.apple.developer.kernel.increased-memory-limit`) is now
+   requested in `app.json`; if signing rejects it, that is a
+   credential/profile gate, not a code fix.
+3. Causal shader compile failure on the phone's Metal driver.
+
+Diagnostics: the on-device panel shows the matrix selection, cache
+shape, and memory estimate, plus the native diagnostics line (adapter,
+limits, kv_caps, fault, estimate) emitted before generation allocates
+and persisted across relaunch — read it back after any crash.
 
 Exclusions: local-engine/server modes, decode-only latents,
 self-test/bench diagnostics, Save PNG/WebM (MP4 save/share exists),
 MemRoPE/History-Forcing (no manifest variant), negative/CFG/i2v (do not
-exist), long re-prompt/extend (does not exist).
+exist), long re-prompt/extend (does not exist), LongLive on device
+(see above).
 **iOS only in v1** — Android registers a stub that reports
 `available: false` and rejects every operation; nothing fakes success.
 
@@ -61,8 +126,8 @@ prepareWeights(options?: { variant?, includeUpscaler? },
 listGallery(): Promise<Array<{ id: string, prompt: string }>>
 generateOnDevice(opts: { galleryId?: string, embedsBase64?: string, seqLen?: number,
     seed, width, height, frames, steps,
-    variant?: 'f4'|'i8'|'f16'|'sf4'|'si8'|'sf16', mode?: 'clip'|'long',
-    upscale?: 0|2|4, attention?: 'auto'|'dense'|'vsa',
+    variant?: 'f4'|'sf4', mode?: 'clip'|'long', // iPhone matrix only
+    upscale?: 0|2, attention?: 'auto',
     f16Mode?: 'off'|'on'|'attn-only', halfKv?: boolean },
   onProgress?: (p: { phase, fraction }) => void):
   Promise<{ videoUri: string, framesWritten: number, stopped: boolean }>
@@ -82,9 +147,10 @@ cancelGenerate(): Promise<void>  // clip: discard; long: stop, keep partial
 - `generateOnDevice` requires exactly one of `galleryId` (an `id` from
   `listGallery()`, i.e. the embed file name) or `embedsBase64` (raw
   little-endian f16, `seqLen × 4096`; `seqLen` is derived from the byte
-  length when omitted). Causal variants (sf4/si8/sf16) are long-only and
-  clip variants (f4/i8/f16) clip-only; long frames must be 9 + 12k
-  within 9..969, clip frames 4n+1. It resolves with a `file://` URI to
+  length when omitted). Matrix only: clip f4 480×272 17/33f; long sf4 320×192
+  165/321/477f or 480×272 165/321f, half-KV locked on, upscale
+  off/×2, attention auto, f16 off. Outside-matrix rejects; irrelevant
+  cross-mode options are stripped. It resolves with a `file://` URI to
   an MP4 in app storage (encoder dims include any upscale), the frames
   written, and `stopped` (long Stop kept a partial video). It rejects on
   missing weights, unknown gallery id, encoder/engine failure, or clip
@@ -141,13 +207,15 @@ void *fw_engine_create2(const char *dit_path, const char *tae_path,
                         const char *upscaler_path /* or NULL */,
                         int f16_mode /* 0 off, 1 on, 2 attn-only */,
                         char *err_buf, size_t err_len);
-int fw_engine_generate(...);        // legacy clip: dense, no upscale
+int fw_engine_generate(...);        // legacy clip: auto attention, no upscale
 int fw_engine_generate2(handle, embeds, len, seq, seed, w, h, frames,
                         attention /* 0 auto, 1 dense, 2 vsa */, upscale,
                         ctx, progress, frame, cancel, err, err_len);
 int fw_engine_generate_long(handle, embeds, len, seq, seed, w, h, frames,
                             cache_frames, sink_frames, half_kv, upscale,
                             ctx, progress, frame, cancel, err, err_len);
+int fw_engine_diagnostics(handle, long_mode, w, h, frames, cache_frames,
+                          out, out_len, err, err_len);
 void fw_engine_destroy(void *handle);
 ```
 
@@ -170,8 +238,10 @@ Semantics the Swift side relies on:
   blocks: the current block finishes and is delivered, then
   `FW_ERR_CANCELLED` returns and Swift finalizes the partial MP4
   (`stopped: true`) when ≥1 frame was written.
-- Progress phases: `prepare`, `denoise`, `decode` (clip), `block`
-  (long, per completed block), `done`.
+- Progress phases: `loading`, `diagnostics` (native adapter limits +
+  kv_caps + memory estimate, before allocation), `preflight`,
+  `prepare`, `denoise`, `decode` (clip), `block` (long, per completed
+  block), `encoding`, `ready`/`done`.
 - Return codes: `FW_OK` (0), `FW_ERR_CANCELLED` (1),
   `FW_ERR_INVALID_ARGUMENT` (2), `FW_ERR_ENGINE` (3), with a message in
   `err_buf` that Swift surfaces in the rejection.

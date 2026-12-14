@@ -291,13 +291,13 @@ export type GenerateOptions = {
   variant?: VariantKey;
   /** Default: derived from `variant`, else 'clip'. */
   mode?: GenerateMode;
-  /** Real-ESRGAN upscale: 0 (off, default), 2, or 4. */
+  /** Real-ESRGAN upscale: 0 (off, default) or 2. x4 is outside the iPhone matrix. */
   upscale?: 0 | 2 | 4;
-  /** Clip only. Default 'auto' (VSA 0.8 only at >= 81 frames). */
+  /** Clip only, 'auto' only on iPhone. Ignored (stripped) in long mode. */
   attention?: AttentionMode;
-  /** f16 math kernels. Default 'off'. */
+  /** f16 math kernels: 'off' only on iPhone. */
   f16Mode?: F16Mode;
-  /** Long only: 16-bit K/V cache. Default true (mobile). */
+  /** Long only, locked on. Ignored (stripped) in clip mode. */
   halfKv?: boolean;
 };
 
@@ -308,7 +308,25 @@ export function isValidLongFrames(frames: number): boolean {
   );
 }
 
-/** Validate generate options; returns a normalized copy (mode/variant/upscale/attention/f16Mode/halfKv defaulted, seqLen resolved for base64 embeds). */
+/**
+ * iPhone support matrix (mirror of the app's src/supportMatrix.ts; each
+ * layer validates independently). Exactly the fastwan.dev mobile matrix:
+ * clip f4 480x272 17/33f; long sf4 320x192 165/321/477f (cache 12) and
+ * 480x272 165/321f (cache 9), half-KV on; upscale off/x2; attention
+ * auto; f16 off. Desktop ranges are rejected, never warned-through.
+ */
+export const IPHONE_MATRIX = {
+  clip: { variant: 'f4', sizes: [{ width: 480, height: 272, frames: [17, 33] }] },
+  long: {
+    variant: 'sf4',
+    sizes: [
+      { width: 320, height: 192, frames: [165, 321, 477] },
+      { width: 480, height: 272, frames: [165, 321] },
+    ],
+  },
+} as const;
+
+/** Validate generate options against the iPhone matrix; returns a normalized copy (mode/variant/upscale/attention/f16Mode/halfKv defaulted, irrelevant cross-mode options stripped, seqLen resolved for base64 embeds). */
 export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions {
   const hasGallery = typeof opts.galleryId === 'string' && opts.galleryId.length > 0;
   const hasEmbeds = typeof opts.embedsBase64 === 'string' && opts.embedsBase64.length > 0;
@@ -325,8 +343,6 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
       throw new Error(`${label} must be a positive integer, got ${value}`);
     }
   }
-  // Mode / variant: causal variants (sf4/si8/sf16) are long-only, clip
-  // variants (f4/i8/f16) are clip-only.
   const mode: GenerateMode = opts.mode ?? (opts.variant ? variantMode(opts.variant) : 'clip');
   if (mode !== 'clip' && mode !== 'long') {
     throw new Error(`mode must be 'clip' or 'long', got ${opts.mode}`);
@@ -342,49 +358,55 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
       `variant ${variant} is a ${variantMode(variant)} checkpoint and cannot run in ${mode} mode`
     );
   }
+  const matrix = IPHONE_MATRIX[mode];
+  if (variant !== matrix.variant) {
+    throw new Error(
+      `variant ${variant} is not in the verified iPhone matrix (only ${matrix.variant} ` +
+        `for ${mode}; other variants are not phone-flagged and risk out-of-memory crashes)`
+    );
+  }
+  const size = matrix.sizes.find((z) => z.width === opts.width && z.height === opts.height);
+  if (!size) {
+    throw new Error(
+      `${opts.width}x${opts.height} is not a supported iPhone ${mode} size ` +
+        `(supported: ${matrix.sizes.map((z) => `${z.width}x${z.height}`).join(', ')})`
+    );
+  }
+  if (!(size.frames as readonly number[]).includes(opts.frames)) {
+    throw new Error(
+      `${opts.frames} frames is not supported at ${opts.width}x${opts.height} on iPhone ` +
+        `(supported: ${size.frames.join('/')})`
+    );
+  }
   const upscale = opts.upscale ?? 0;
-  if (upscale !== 0 && upscale !== 2 && upscale !== 4) {
-    throw new Error(`upscale must be 0, 2, or 4, got ${opts.upscale}`);
+  if (upscale !== 0 && upscale !== 2) {
+    throw new Error(
+      `upscale must be 0 or 2 on iPhone (x4 is outside the verified matrix), got ${opts.upscale}`
+    );
   }
-  const attention: AttentionMode = opts.attention ?? 'auto';
-  if (attention !== 'auto' && attention !== 'dense' && attention !== 'vsa') {
-    throw new Error(`attention must be 'auto', 'dense', or 'vsa', got ${opts.attention}`);
-  }
-  if (mode === 'long' && attention !== 'auto') {
-    throw new Error('attention applies to clip mode only (the causal path is dense)');
+  // Irrelevant cross-mode options are stripped, never thrown on: a leaked
+  // halfKv in clip or attention in long was a proven build-8 defect.
+  const attention: AttentionMode = mode === 'long' ? 'auto' : (opts.attention ?? 'auto');
+  if (attention !== 'auto') {
+    throw new Error(
+      `attention must be 'auto' on iPhone (auto resolves to dense at 17/33 frames), got ${opts.attention}`
+    );
   }
   const f16Mode: F16Mode = opts.f16Mode ?? 'off';
-  if (f16Mode !== 'off' && f16Mode !== 'on' && f16Mode !== 'attn-only') {
-    throw new Error(`f16Mode must be 'off', 'on', or 'attn-only', got ${opts.f16Mode}`);
+  if (f16Mode !== 'off') {
+    throw new Error(`f16Mode must be 'off' on iPhone, got ${opts.f16Mode}`);
   }
-  const halfKv = opts.halfKv ?? true;
-  if (mode === 'clip' && opts.halfKv === true) {
-    throw new Error('halfKv applies to long mode only (clip has no K/V cache)');
+  const halfKv = mode === 'long';
+  if (mode === 'long' && opts.halfKv === false) {
+    throw new Error(
+      'halfKv is locked on for long mode on iPhone (an f32 K/V cache would double cache memory)'
+    );
   }
-  // Engine geometry rules (rust/include/fastwan_engine.h): width/height are
-  // multiples of 16 (VAE 8x * patch 2). Clip frames is 4n+1 with steps
-  // fixed at 3 (the DMD schedule [1000, 757, 522]); long frames is
-  // 9 + 12k within 9..969 (9 first block, then 12/block) with 4
-  // forwards/block.
-  if (opts.width % 16 !== 0 || opts.height % 16 !== 0) {
-    throw new Error(`width and height must be multiples of 16, got ${opts.width}x${opts.height}`);
+  if (mode === 'clip' && opts.steps !== 3) {
+    throw new Error(`steps must be 3 (FastWan's fixed DMD schedule), got ${opts.steps}`);
   }
-  if (mode === 'clip') {
-    if (opts.frames % 4 !== 1) {
-      throw new Error(`frames must be 4n+1 (e.g. 33, 49), got ${opts.frames}`);
-    }
-    if (opts.steps !== 3) {
-      throw new Error(`steps must be 3 (FastWan's fixed DMD schedule), got ${opts.steps}`);
-    }
-  } else {
-    if (!isValidLongFrames(opts.frames)) {
-      throw new Error(
-        `long-mode frames must be 9 + 12k within 9..969 (e.g. 165, 321, 477, 969), got ${opts.frames}`
-      );
-    }
-    if (opts.steps !== 4) {
-      throw new Error(`steps must be 4 in long mode (4 forwards/block), got ${opts.steps}`);
-    }
+  if (mode === 'long' && opts.steps !== 4) {
+    throw new Error(`steps must be 4 in long mode (4 forwards/block), got ${opts.steps}`);
   }
   if (!Number.isInteger(opts.seed) || opts.seed < 0) {
     throw new Error(`seed must be a non-negative integer, got ${opts.seed}`);

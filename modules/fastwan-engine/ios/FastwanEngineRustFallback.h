@@ -77,6 +77,12 @@ int fw_engine_generate_long(void *handle, const uint16_t *embeds_f16,
                             fw_frame_cb frame_cb, volatile int *cancel_flag,
                             char *err_buf, size_t err_len);
 
+int fw_engine_diagnostics(void *handle, int long_mode,
+                          uint32_t width, uint32_t height, uint32_t frames,
+                          uint32_t cache_frames,
+                          char *out_buf, size_t out_len,
+                          char *err_buf, size_t err_len);
+
 void fw_engine_destroy(void *handle);
 
 #ifdef __cplusplus

@@ -116,6 +116,7 @@ public class FastwanEngineModule: Module {
             "videoUri": generated.videoUri,
             "framesWritten": generated.framesWritten,
             "stopped": generated.stopped,
+            "diagnostics": generated.diagnostics,
           ] as [String: Any])
         case .failure(let error):
           promise.reject(FastwanException(error.localizedDescription))

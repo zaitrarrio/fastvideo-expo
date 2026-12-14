@@ -174,10 +174,11 @@ test('native bridge absent in node / Expo Go-like context -> unavailable, no thr
   assert.equal(nativeAvailable({ isNativeAvailable: () => { throw new Error('no native'); } }), false);
 });
 
-test('on-device mode constants mirror fastwan.dev', () => {
-  assert.deepEqual(CLIP_SIZES.map((s) => s.label), ['832×480', '480×832', '640×352', '480×272']);
-  assert.deepEqual(LONG_SIZES.map((s) => s.label), ['320×192', '480×272', '640×352']);
-  assert.deepEqual(CLIP_LENGTHS, [81, 49, 33, 17]);
+test('on-device mode constants: all options listed, matrix disables unsupported', () => {
+  assert.deepEqual(CLIP_SIZES.map((s) => s.label),
+    ['320\u00d7192', '480\u00d7272', '640\u00d7352', '832\u00d7480', '480\u00d7832']);
+  assert.deepEqual(LONG_SIZES.map((s) => s.label), CLIP_SIZES.map((s) => s.label));
+  assert.deepEqual(CLIP_LENGTHS, [17, 33, 49, 81]);
   assert.deepEqual(LONG_LENGTHS, [165, 321, 477, 969]);
   assert.deepEqual(variantsForMode('clip').map((v) => v.key), ['f4', 'i8', 'f16']);
   assert.deepEqual(variantsForMode('long').map((v) => v.key), ['sf4', 'si8', 'sf16']);
@@ -189,23 +190,22 @@ test('on-device mode constants mirror fastwan.dev', () => {
   assert.equal(variantInfo('sf16').bytes, 2838076944);
   assert.equal(longCacheFrames(320, 192), 12);
   assert.equal(longCacheFrames(480, 272), 9);
-  assert.equal(longCacheFrames(640, 352), 9);
+  assert.equal(longCacheFrames(640, 352), 0); // unsupported size
   assert.deepEqual(outputDims({ width: 480, height: 272, upscale: 2 }), { width: 960, height: 544 });
   assert.deepEqual(outputDims({ width: 480, height: 272, upscale: 0 }), { width: 480, height: 272 });
 });
 
-test('on-device warnings: non-mobile variant, x4, 832x480; quiet defaults', () => {
-  const quiet = onDeviceWarnings({ mode: 'clip', variant: 'f4', width: 480, height: 272, frames: 33, upscale: 0 });
-  assert.deepEqual(quiet, []);
-  const quietLong = onDeviceWarnings({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 2 });
-  assert.deepEqual(quietLong, []);
-  const loud = onDeviceWarnings({ mode: 'clip', variant: 'f16', width: 832, height: 480, frames: 81, upscale: 4 });
-  assert.equal(loud.length, 3);
-  assert.match(loud[0], /not phone-flagged/);
-  assert.match(loud[1], /832×480/);
-  assert.match(loud[2], /3328×1920/);
+test('on-device warnings are matrix violations; quiet defaults', () => {
+  const clip = { mode: 'clip', variant: 'f4', width: 480, height: 272, frames: 33, upscale: 0, attention: 'auto', f16Mode: 'off', halfKv: false };
+  assert.deepEqual(onDeviceWarnings(clip), []);
+  const long = { mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 2, attention: 'auto', f16Mode: 'off', halfKv: true };
+  assert.deepEqual(onDeviceWarnings(long), []);
+  const loud = onDeviceWarnings({ ...clip, variant: 'f16', width: 832, height: 480, frames: 81, upscale: 4 });
+  assert.ok(loud.length >= 3);
+  assert.match(loud.join(' '), /not phone-flagged/);
+  assert.match(loud.join(' '), /832\u00d7480/);
   assert.match(
-    onDeviceWarnings({ mode: 'long', variant: 'si8', width: 320, height: 192, frames: 969, upscale: 0 }).join(' '),
+    onDeviceWarnings({ ...long, variant: 'si8', width: 320, height: 192, frames: 969, upscale: 0 }).join(' '),
     /not phone-flagged.*969 frames/s);
 });
 
@@ -222,7 +222,7 @@ test('history label + gate per variant/upscale', () => {
   assert.match(generateGate({ ...base, variant: 'f4' }).reason, /cannot run in long mode/);
   assert.match(generateGate({ ...base, weights: { ...sf4Ready, variant: 'si8' }, variant: 'sf4' }).reason, /Weights state is for variant si8/);
   assert.match(generateGate({ ...base, weights: { ...sf4Ready, includeUpscaler: false } }).reason, /Real-ESRGAN/);
-  assert.match(generateGate({ ...base, upscale: 3 }).reason, /×2, or ×4/);
+  assert.match(generateGate({ ...base, upscale: 4 }).reason, /off or ×2 on iPhone/);
   const ui = weightsUiState(true, { ...sf4Ready, status: 'missing', ditBytes: 0, taeBytes: 0, upscalerBytes: 0 }, 'sf4');
   assert.match(ui.detail, /sf4 DiT \+ TAEHV \+ Real-ESRGAN upscaler/);
 });
