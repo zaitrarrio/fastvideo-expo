@@ -181,11 +181,19 @@ test('on-device mode constants: all options listed, matrix disables unsupported'
   assert.deepEqual(CLIP_LENGTHS, [17, 33, 49, 81]);
   assert.deepEqual(LONG_LENGTHS, [165, 321, 477, 969]);
   assert.deepEqual(variantsForMode('clip').map((v) => v.key), ['f4', 'i8', 'f16']);
-  assert.deepEqual(variantsForMode('long').map((v) => v.key), ['sf4', 'si8', 'sf16']);
+  // Causal modes list the other causal checkpoint disabled-with-reason.
+  assert.deepEqual(variantsForMode('long').map((v) => v.key), ['sf4', 'si8', 'sf16', 'll4']);
+  assert.deepEqual(variantsForMode('longlive').map((v) => v.key), ['ll4', 'sf4', 'si8', 'sf16']);
   assert.equal(defaultVariantForMode('clip'), 'f4');
   assert.equal(defaultVariantForMode('long'), 'sf4');
+  assert.equal(defaultVariantForMode('longlive'), 'll4');
   assert.equal(variantInfo('f4').mobile, true);
   assert.equal(variantInfo('sf4').mobile, true);
+  assert.equal(variantInfo('ll4').mobile, true);
+  assert.equal(variantInfo('ll4').causal, true);
+  assert.equal(variantInfo('ll4').mode, 'longlive');
+  // ll4 file size is manifest-only, never hardcoded.
+  assert.equal(variantInfo('ll4').bytes, null);
   assert.equal(variantInfo('f16').mobile, false);
   assert.equal(variantInfo('sf16').bytes, 2838076944);
   assert.equal(longCacheFrames(320, 192), 12);
@@ -212,7 +220,10 @@ test('on-device warnings are matrix violations; quiet defaults', () => {
 test('history label + gate per variant/upscale', () => {
   assert.equal(
     historyVariantLabel({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 2 }),
-    'on-device long sf4 · 480×272 · 165f · ×2');
+    'on-device long (SFwan) sf4 · 480×272 · 165f · ×2');
+  assert.equal(
+    historyVariantLabel({ mode: 'longlive', variant: 'll4', width: 320, height: 192, frames: 165, upscale: 0 }),
+    'on-device LongLive ll4 · 320×192 · 165f');
   assert.match(
     historyVariantLabel({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 0, stopped: true }),
     /stopped \(partial\)/);
@@ -225,4 +236,16 @@ test('history label + gate per variant/upscale', () => {
   assert.match(generateGate({ ...base, upscale: 4 }).reason, /off or ×2 on iPhone/);
   const ui = weightsUiState(true, { ...sf4Ready, status: 'missing', ditBytes: 0, taeBytes: 0, upscalerBytes: 0 }, 'sf4');
   assert.match(ui.detail, /sf4 DiT \+ TAEHV \+ Real-ESRGAN upscaler/);
+  // LongLive gate: ll4 weights + longlive mode; sf4 weights reject.
+  const llReady = { ...sf4Ready, variant: 'll4' };
+  const llBase = { available: true, weights: llReady, promptSource: 'gallery', galleryId: 'fox', variant: 'll4', mode: 'longlive', upscale: 2 };
+  assert.equal(generateGate(llBase).ok, true);
+  assert.match(generateGate({ ...llBase, variant: 'sf4' }).reason, /cannot run in longlive mode/);
+  assert.match(generateGate({ ...llBase, mode: 'long' }).reason, /cannot run in long mode/);
+  // ll4 weights UI before the manifest is read: no invented size.
+  const llUi = weightsUiState(true,
+    { status: 'missing', variant: 'll4', ditBytes: 0, taeBytes: 0, expectedDitBytes: 0, expectedTaeBytes: 22642902 },
+    'll4');
+  assert.equal(llUi.canDownload, true);
+  assert.match(llUi.detail, /read from the live manifest/);
 });

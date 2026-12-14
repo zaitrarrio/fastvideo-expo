@@ -22,11 +22,17 @@ test('matrix defaults are the safest configs', () => {
     mode: 'long', variant: 'sf4', width: 320, height: 192, frames: 165,
     upscale: 0, attention: 'auto', f16Mode: 'off', halfKv: true,
   });
+  // LongLive defaults: safest long config, ll4.
+  assert.deepEqual(defaultSelection('longlive'), {
+    mode: 'longlive', variant: 'll4', width: 320, height: 192, frames: 165,
+    upscale: 0, attention: 'auto', f16Mode: 'off', halfKv: true,
+  });
   assert.deepEqual(OD_DEFAULT_SETTINGS, {
-    clipVariant: 'f4', longVariant: 'sf4', upscale: 0, attention: 'auto',
-    f16Mode: 'off', halfKv: true,
+    clipVariant: 'f4', longVariant: 'sf4', longliveVariant: 'll4',
+    upscale: 0, attention: 'auto', f16Mode: 'off', halfKv: true,
     clipWidth: 480, clipHeight: 272, clipFrames: 33,
     longWidth: 320, longHeight: 192, longFrames: 165,
+    longliveWidth: 320, longliveHeight: 192, longliveFrames: 165,
   });
 });
 
@@ -38,34 +44,39 @@ test('every supported combination validates clean', () => {
       }), []);
     }
   }
-  for (const [width, height, framesList, cache] of [
-    [320, 192, [165, 321, 477], 12],
-    [480, 272, [165, 321], 9],
-  ]) {
-    assert.deepEqual(supportedFrames('long', width, height), framesList);
-    assert.equal(cacheFramesFor('long', width, height), cache);
-    for (const frames of framesList) {
-      for (const upscale of [0, 2]) {
-        assert.deepEqual(validateSelection({
-          ...defaultSelection('long'), width, height, frames, upscale,
-        }), []);
+  for (const mode of ['long', 'longlive']) {
+    for (const [width, height, framesList, cache] of [
+      [320, 192, [165, 321, 477], 12],
+      [480, 272, [165, 321], 9],
+    ]) {
+      assert.deepEqual(supportedFrames(mode, width, height), framesList);
+      assert.equal(cacheFramesFor(mode, width, height), cache);
+      for (const frames of framesList) {
+        for (const upscale of [0, 2]) {
+          assert.deepEqual(validateSelection({
+            ...defaultSelection(mode), width, height, frames, upscale,
+          }), [], `${mode} ${width}x${height} ${frames}f x${upscale}`);
+        }
       }
     }
   }
 });
 
 test('every disabled combination has a reason', () => {
-  // Variants: only f4 clip / sf4 long.
-  for (const mode of ['clip', 'long']) {
+  // Variants: only f4 clip / sf4 long / ll4 longlive. SFwan weights are
+  // not LongLive weights and vice versa (cross-mode checkpoint reason).
+  for (const mode of ['clip', 'long', 'longlive']) {
     for (const variant of ALL_VARIANT_KEYS) {
       const state = variantOptionState(mode, variant);
-      const supported = variant === (mode === 'clip' ? 'f4' : 'sf4');
+      const supported = variant === (mode === 'clip' ? 'f4' : mode === 'long' ? 'sf4' : 'll4');
       assert.equal(state.supported, supported, `${mode}/${variant}`);
       if (!supported) assert.match(state.reason, /checkpoint|not phone-flagged/);
     }
   }
+  assert.match(variantOptionState('longlive', 'sf4').reason, /long checkpoint/);
+  assert.match(variantOptionState('long', 'll4').reason, /longlive checkpoint/);
   // Sizes.
-  for (const mode of ['clip', 'long']) {
+  for (const mode of ['clip', 'long', 'longlive']) {
     for (const size of ALL_SIZES) {
       const state = sizeOptionState(mode, size.width, size.height);
       const supported = mode === 'clip'
@@ -81,11 +92,13 @@ test('every disabled combination has a reason', () => {
     assert.equal(state.supported, [17, 33].includes(frames), `clip ${frames}`);
     if (!state.supported) assert.match(state.reason, /not supported/);
   }
-  for (const frames of ALL_LONG_LENGTHS) {
-    assert.equal(framesOptionState('long', 320, 192, frames).supported,
-      [165, 321, 477].includes(frames), `long 320 ${frames}`);
-    assert.equal(framesOptionState('long', 480, 272, frames).supported,
-      [165, 321].includes(frames), `long 480 ${frames}`);
+  for (const mode of ['long', 'longlive']) {
+    for (const frames of ALL_LONG_LENGTHS) {
+      assert.equal(framesOptionState(mode, 320, 192, frames).supported,
+        [165, 321, 477].includes(frames), `${mode} 320 ${frames}`);
+      assert.equal(framesOptionState(mode, 480, 272, frames).supported,
+        [165, 321].includes(frames), `${mode} 480 ${frames}`);
+    }
   }
   // Upscale / attention / f16 / half-KV.
   for (const upscale of ALL_UPSCALES) {
@@ -96,6 +109,8 @@ test('every disabled combination has a reason', () => {
     assert.equal(attentionOptionState('clip', attention).supported, attention === 'auto');
     assert.equal(attentionOptionState('long', attention).supported, false);
     assert.match(attentionOptionState('long', attention).reason, /does not apply to long/);
+    assert.equal(attentionOptionState('longlive', attention).supported, false);
+    assert.match(attentionOptionState('longlive', attention).reason, /does not apply to longlive/);
   }
   for (const f16Mode of ALL_F16_MODES) {
     assert.equal(f16OptionState(f16Mode).supported, f16Mode === 'off');
@@ -103,6 +118,9 @@ test('every disabled combination has a reason', () => {
   assert.equal(halfKvOptionState('long', true).supported, true);
   assert.equal(halfKvOptionState('long', false).supported, false);
   assert.match(halfKvOptionState('long', false).reason, /locked on/);
+  assert.equal(halfKvOptionState('longlive', true).supported, true);
+  assert.equal(halfKvOptionState('longlive', false).supported, false);
+  assert.match(halfKvOptionState('longlive', false).reason, /locked on for longlive/);
   assert.equal(halfKvOptionState('clip', true).supported, false);
   assert.equal(halfKvOptionState('clip', false).supported, false);
   assert.match(halfKvOptionState('clip', true).reason, /does not apply to clip/);
@@ -120,6 +138,12 @@ test('validateSelection rejects desktop ranges, ignores irrelevant leaks', () =>
   // attention in long is irrelevant: not an error by itself.
   assert.deepEqual(validateSelection({ ...defaultSelection('long'), attention: 'vsa' }), []);
   assert.ok(validateSelection({ ...defaultSelection('long'), halfKv: false }).length > 0);
+  // LongLive: same leak rules; sf4 weights in longlive mode reject.
+  assert.deepEqual(validateSelection({ ...defaultSelection('longlive'), attention: 'vsa' }), []);
+  assert.ok(validateSelection({ ...defaultSelection('longlive'), halfKv: false }).length > 0);
+  assert.ok(validateSelection({ ...defaultSelection('longlive'), variant: 'sf4' }).length > 0);
+  assert.ok(validateSelection({ ...defaultSelection('long'), variant: 'll4' }).length > 0);
+  assert.ok(validateSelection({ ...defaultSelection('longlive'), upscale: 4 }).length > 0);
 });
 
 test('clamping: dependent controls re-validate together', () => {
@@ -138,6 +162,11 @@ test('clamping: dependent controls re-validate together', () => {
   assert.equal(clampSelection({ mode: 'clip', variant: 'i8' }).variant, 'f4');
   assert.equal(clampSelection({ mode: 'long', variant: 'sf16' }).variant, 'sf4');
   assert.equal(clampSelection({ mode: 'long', variant: 'f4' }).variant, 'sf4');
+  assert.equal(clampSelection({ mode: 'long', variant: 'll4' }).variant, 'sf4');
+  assert.equal(clampSelection({ mode: 'longlive', variant: 'sf4' }).variant, 'll4');
+  assert.equal(clampSelection({ mode: 'longlive', width: 480, height: 272, frames: 477 }).frames, 321);
+  assert.equal(clampSelection({ mode: 'longlive', width: 640, height: 352, frames: 969 }).width, 320);
+  assert.equal(clampSelection({ mode: 'longlive', halfKv: false }).halfKv, true);
   assert.equal(clampSelection({ mode: 'clip', upscale: 4 }).upscale, 2);
   assert.equal(clampSelection({ mode: 'clip', upscale: 3 }).upscale, 0);
   assert.equal(clampSelection({ mode: 'clip', attention: 'vsa' }).attention, 'auto');
@@ -160,13 +189,21 @@ test('persisted build-8 settings clamp on load', () => {
   };
   const clamped = clampOdSettings(build8);
   assert.deepEqual(clamped, {
-    clipVariant: 'f4', longVariant: 'sf4', upscale: 2, attention: 'auto',
-    f16Mode: 'off', halfKv: true,
+    clipVariant: 'f4', longVariant: 'sf4', longliveVariant: 'll4',
+    upscale: 2, attention: 'auto', f16Mode: 'off', halfKv: true,
     clipWidth: 480, clipHeight: 272, clipFrames: 33,
     longWidth: 480, longHeight: 272, longFrames: 321, // 477 clamped by size
+    longliveWidth: 320, longliveHeight: 192, longliveFrames: 165,
   });
   assert.deepEqual(validateSelection(selectionForMode(clamped, 'clip')), []);
   assert.deepEqual(validateSelection(selectionForMode(clamped, 'long')), []);
+  assert.deepEqual(validateSelection(selectionForMode(clamped, 'longlive')), []);
+  // A persisted LongLive selection clamps independently of SFwan's.
+  const ll = clampOdSettings({
+    ...OD_DEFAULT_SETTINGS, longliveWidth: 480, longliveHeight: 272, longliveFrames: 477,
+  });
+  assert.equal(ll.longliveFrames, 321);
+  assert.equal(ll.longFrames, 165); // SFwan settings untouched
   assert.deepEqual(clampOdSettings(null), OD_DEFAULT_SETTINGS);
   assert.deepEqual(clampOdSettings('junk'), OD_DEFAULT_SETTINGS);
   // A supported build-8 selection survives untouched.
@@ -190,6 +227,19 @@ test('memory estimate matches the audit numbers', () => {
   assert.ok(big.totalBytes > smallest.totalBytes);
   const clip = estimateOnDeviceMemoryBytes(defaultSelection('clip'));
   assert.equal(clip.kvCacheBytes, 0);
+  // LongLive estimate: same cache/workspace as long; DiT bytes are
+  // manifest-only, so without an override the estimate is a floor that
+  // says so, and with the manifest size it matches the long total at
+  // the same DiT size.
+  const llUnknown = estimateOnDeviceMemoryBytes(defaultSelection('longlive'));
+  assert.equal(llUnknown.kvCacheBytes, smallest.kvCacheBytes);
+  assert.equal(llUnknown.cacheFrames, 12);
+  assert.equal(llUnknown.ditBytesKnown, false);
+  assert.match(formatMemoryEstimate(llUnknown), /LongLive DiT.*manifest/);
+  const llKnown = estimateOnDeviceMemoryBytes(
+    defaultSelection('longlive'), undefined, 837_162_584);
+  assert.equal(llKnown.ditBytesKnown, true);
+  assert.equal(llKnown.totalBytes, smallest.totalBytes);
 });
 
 test('runOnDeviceGenerate strips cross-mode leaks before the bridge', async () => {
@@ -223,6 +273,17 @@ test('runOnDeviceGenerate strips cross-mode leaks before the bridge', async () =
     });
   assert.equal('attention' in seen[1], false);
   assert.equal(seen[1].halfKv, true);
+  // LongLive: attention leak stripped, halfKv locked, ll4/mode kept.
+  await runOnDeviceGenerate(bridge,
+    { ...gate, weights: { ...ready, variant: 'll4' } },
+    {
+      galleryId: 'fox', seed: 7, width: 320, height: 192, frames: 165, steps: 4,
+      mode: 'longlive', variant: 'll4', attention: 'vsa', halfKv: true, upscale: 2,
+    });
+  assert.equal('attention' in seen[2], false);
+  assert.equal(seen[2].halfKv, true);
+  assert.equal(seen[2].mode, 'longlive');
+  assert.equal(seen[2].variant, 'll4');
   // Relevant unsupported values reject before the bridge.
   await assert.rejects(() => runOnDeviceGenerate(bridge, gate, {
     galleryId: 'fox', seed: 7, width: 832, height: 480, frames: 81, steps: 3, mode: 'clip',
@@ -231,16 +292,20 @@ test('runOnDeviceGenerate strips cross-mode leaks before the bridge', async () =
     galleryId: 'fox', seed: 7, width: 480, height: 272, frames: 33, steps: 3,
     mode: 'clip', upscale: 4,
   }), /×2 only/);
-  assert.equal(seen.length, 2);
+  assert.equal(seen.length, 3);
 });
 
-test('LongLive copy is honest: no on-device candidate, cli_only remote', () => {
+test('LongLive copy: real on-device 1.0, SFwan never labelled LongLive', () => {
   const longlive = MODELS.find((m) => m.id === 'longlive');
-  assert.match(longlive.tagline, /NOT available on device/);
-  assert.match(longlive.tagline, /cli_only/);
-  assert.match(longlive.tagline, /never labelled LongLive/);
-  assert.doesNotMatch(longlive.tagline + longlive.runtime, /on-device candidate/);
-  for (const variant of longlive.variants) assert.match(variant.note, /cli_only/);
+  assert.match(longlive.tagline, /ON DEVICE/);
+  assert.match(longlive.tagline, /ll4/);
+  assert.match(longlive.tagline, /merged/);
+  assert.match(longlive.tagline, /No mid-stream prompt switch/);
+  assert.doesNotMatch(longlive.tagline + longlive.runtime, /NOT available on device/);
+  assert.doesNotMatch(longlive.tagline + longlive.runtime, /cli_only/);
+  assert.equal(longlive.variants.length, 1);
+  assert.match(longlive.variants[0].label, /LongLive 1\.0/);
+  assert.deepEqual(longlive.defaults, { width: 320, height: 192, frames: 165, steps: 4 });
   // SFwan is Self-Forcing, never LongLive.
   const sfwan = MODELS.find((m) => m.id === 'sfwan');
   assert.match(sfwan.tagline, /Self-Forcing/);

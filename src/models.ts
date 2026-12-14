@@ -103,14 +103,13 @@ export const MODELS: ModelCard[] = [
   {
     id: 'longlive', engine: 'longlive',
     name: 'LongLive',
-    tagline: 'Realtime interactive long video. NOT available on device (weights not converted/published for this engine yet; non-commercial licence) and not job-enabled remotely (Studio catalog: cli_only, serve: false). On-device long mode is Self-Forcing (SFwan card) — SF weights are never labelled LongLive.',
-    ditSize: '1.3B DiT ~2.7 GB fp16 / 1.4 GB int8 · 2.0 5B bf16 ~10 GB, NVFP4 ~2.5 GB',
-    runtime: 'Unavailable: no on-device build; remote catalog entries are cli_only (not job-enabled)',
+    tagline: 'LongLive 1.0 realtime long video (Wan2.1-T2V-1.3B + rank-256 LoRA merged, CC BY-NC-SA): 3 latent frames/block, 4 DMD steps/block, 12-frame KV window with a 3-frame sink, Stop keeps the partial video. Runs ON DEVICE by default in the verified iPhone matrix (ll4 DiT + TAEHV, 320×192 up to 477 frames or 480×272 up to 321, half-KV on, optional Real-ESRGAN ×2 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). No mid-stream prompt switch, Infinity-RoPE, or TriAttention on device; LongLive 2.0 5B / Plug / stories are not on-device modes.',
+    ditSize: 'DiT ll4 4-bit on device (file size from weights manifest; encoder excluded)',
+    runtime: 'On device (default) · LongLive 1.0 only',
     variants: [
-      { id: 'longlive2-rs', label: 'LongLive 2.0 5B', note: 'cli_only in Studio catalog — not job-enabled', task: 'long', defaults: { width: 1280, height: 704, frames: 253, steps: 4 } },
-      { id: 'longlive-rs-1.0', label: 'LongLive 1.0 1.3B', note: 'Wan2.1-T2V-1.3B + LoRA · cli_only — not job-enabled · CC BY-NC-SA', task: 'long', defaults: { width: 832, height: 480, frames: 237, steps: 4 } },
+      { id: 'longlive-rs-1.0', label: 'LongLive 1.0 1.3B · ll4 on device', note: 'Wan2.1-T2V-1.3B + merged LoRA · CC BY-NC-SA', task: 'long', defaults: { width: 320, height: 192, frames: 165, steps: 4 } },
     ],
-    defaults: { width: 1280, height: 704, frames: 253, steps: 4 },
+    defaults: { width: 320, height: 192, frames: 165, steps: 4 },
     examples: [
       'A continuous walk through a bustling night market, lanterns swaying',
       'Flying over a river canyon that slowly turns into a waterfall',

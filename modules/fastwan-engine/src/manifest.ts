@@ -43,19 +43,21 @@ export const EXPECTED_TAE_FILE = 'taew2_1.safetensors';
 export const EXPECTED_UPSCALER_BYTES = 2_490_032;
 export const EXPECTED_UPSCALER_FILE = 'realesr-animevideov3.safetensors';
 
-/** DiT variant keys in the manifest. Clip: f4/i8/f16. Long (causal): sf4/si8/sf16. */
-export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16';
+/** DiT variant keys in the manifest. Clip: f4/i8/f16. Long (Self-Forcing
+ *  causal): sf4/si8/sf16. LongLive 1.0 causal: ll4. */
+export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16' | 'll4';
 export const CLIP_VARIANT_KEYS: VariantKey[] = ['f4', 'i8', 'f16'];
 export const LONG_VARIANT_KEYS: VariantKey[] = ['sf4', 'si8', 'sf16'];
+export const LONGLIVE_VARIANT_KEYS: VariantKey[] = ['ll4'];
 
 export type VariantSpec = {
   file: string;
   bytes: number;
   label?: string;
   name?: string;
-  /** Long causal (Self-Forcing) checkpoint. */
+  /** Long causal checkpoint (Self-Forcing sf4/si8/sf16, LongLive ll4). */
   causal: boolean;
-  /** Flagged mobile in the manifest (only f4 and sf4 are). */
+  /** Flagged mobile in the manifest (f4, sf4, and ll4). */
   mobile: boolean;
 };
 
@@ -67,14 +69,19 @@ export const EXPECTED_VARIANTS: Record<VariantKey, VariantSpec> = {
   sf4: { file: 'self-forcing-1.3b-f4.safetensors', bytes: 837_162_584, label: 'Long video (Self-Forcing) · 4-bit', causal: true, mobile: true },
   si8: { file: 'self-forcing-1.3b-i8.safetensors', bytes: 1_489_624_408, label: 'Long video (Self-Forcing) · int8', causal: true, mobile: false },
   sf16: { file: 'self-forcing-1.3b-f16.safetensors', bytes: 2_838_076_944, label: 'Long video (Self-Forcing) · f16', causal: true, mobile: false },
+  // Manifest-only sentinel: file '' / bytes 0 mean "unknown until the
+  // live manifest is read" (prepareWeights/getWeightsState resolve the
+  // real file name and byte size from manifest.json at runtime).
+  ll4: { file: '', bytes: 0, label: 'LongLive 1.0 · 4-bit (merged LoRA)', causal: true, mobile: true },
 };
 
 export function isVariantKey(value: unknown): value is VariantKey {
   return typeof value === 'string' && value in EXPECTED_VARIANTS;
 }
 
-/** 'clip' for f4/i8/f16, 'long' for the causal sf4/si8/sf16. */
-export function variantMode(variant: VariantKey): 'clip' | 'long' {
+/** 'clip' f4/i8/f16, 'long' Self-Forcing sf4/si8/sf16, 'longlive' ll4. */
+export function variantMode(variant: VariantKey): 'clip' | 'long' | 'longlive' {
+  if (variant === 'll4') return 'longlive';
   return EXPECTED_VARIANTS[variant].causal ? 'long' : 'clip';
 }
 
@@ -273,7 +280,7 @@ export function weightsStatusForVariant(
   return 'missing';
 }
 
-export type GenerateMode = 'clip' | 'long';
+export type GenerateMode = 'clip' | 'long' | 'longlive';
 export type AttentionMode = 'auto' | 'dense' | 'vsa';
 export type F16Mode = 'off' | 'on' | 'attn-only';
 
@@ -287,17 +294,17 @@ export type GenerateOptions = {
   frames: number;
   /** Clip: fixed 3 (DMD). Long: 4 forwards/block (informational; engine-fixed). */
   steps: number;
-  /** DiT variant; default f4 (clip) / sf4 (long). Must match `mode`. */
+  /** DiT variant; default f4 (clip) / sf4 (long) / ll4 (longlive). Must match `mode`. */
   variant?: VariantKey;
   /** Default: derived from `variant`, else 'clip'. */
   mode?: GenerateMode;
   /** Real-ESRGAN upscale: 0 (off, default) or 2. x4 is outside the iPhone matrix. */
   upscale?: 0 | 2 | 4;
-  /** Clip only, 'auto' only on iPhone. Ignored (stripped) in long mode. */
+  /** Clip only, 'auto' only on iPhone. Ignored (stripped) in long/LongLive mode. */
   attention?: AttentionMode;
   /** f16 math kernels: 'off' only on iPhone. */
   f16Mode?: F16Mode;
-  /** Long only, locked on. Ignored (stripped) in clip mode. */
+  /** Long/LongLive only, locked on. Ignored (stripped) in clip mode. */
   halfKv?: boolean;
 };
 
@@ -311,14 +318,22 @@ export function isValidLongFrames(frames: number): boolean {
 /**
  * iPhone support matrix (mirror of the app's src/supportMatrix.ts; each
  * layer validates independently). Exactly the fastwan.dev mobile matrix:
- * clip f4 480x272 17/33f; long sf4 320x192 165/321/477f (cache 12) and
- * 480x272 165/321f (cache 9), half-KV on; upscale off/x2; attention
- * auto; f16 off. Desktop ranges are rejected, never warned-through.
+ * clip f4 480x272 17/33f; long sf4 and LongLive ll4 320x192
+ * 165/321/477f (cache 12) and 480x272 165/321f (cache 9), half-KV on;
+ * upscale off/x2; attention auto; f16 off. Desktop ranges are rejected,
+ * never warned-through.
  */
 export const IPHONE_MATRIX = {
   clip: { variant: 'f4', sizes: [{ width: 480, height: 272, frames: [17, 33] }] },
   long: {
     variant: 'sf4',
+    sizes: [
+      { width: 320, height: 192, frames: [165, 321, 477] },
+      { width: 480, height: 272, frames: [165, 321] },
+    ],
+  },
+  longlive: {
+    variant: 'll4',
     sizes: [
       { width: 320, height: 192, frames: [165, 321, 477] },
       { width: 480, height: 272, frames: [165, 321] },
@@ -344,10 +359,12 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
     }
   }
   const mode: GenerateMode = opts.mode ?? (opts.variant ? variantMode(opts.variant) : 'clip');
-  if (mode !== 'clip' && mode !== 'long') {
-    throw new Error(`mode must be 'clip' or 'long', got ${opts.mode}`);
+  if (mode !== 'clip' && mode !== 'long' && mode !== 'longlive') {
+    throw new Error(`mode must be 'clip', 'long' or 'longlive', got ${opts.mode}`);
   }
-  const variant: VariantKey = opts.variant ?? (mode === 'long' ? 'sf4' : 'f4');
+  const longLike = mode !== 'clip';
+  const variant: VariantKey =
+    opts.variant ?? (mode === 'longlive' ? 'll4' : mode === 'long' ? 'sf4' : 'f4');
   if (!isVariantKey(variant)) {
     throw new Error(
       `variant must be one of ${Object.keys(EXPECTED_VARIANTS).join('/')}, got ${opts.variant}`
@@ -386,7 +403,7 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
   }
   // Irrelevant cross-mode options are stripped, never thrown on: a leaked
   // halfKv in clip or attention in long was a proven build-8 defect.
-  const attention: AttentionMode = mode === 'long' ? 'auto' : (opts.attention ?? 'auto');
+  const attention: AttentionMode = longLike ? 'auto' : (opts.attention ?? 'auto');
   if (attention !== 'auto') {
     throw new Error(
       `attention must be 'auto' on iPhone (auto resolves to dense at 17/33 frames), got ${opts.attention}`
@@ -396,17 +413,17 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
   if (f16Mode !== 'off') {
     throw new Error(`f16Mode must be 'off' on iPhone, got ${opts.f16Mode}`);
   }
-  const halfKv = mode === 'long';
-  if (mode === 'long' && opts.halfKv === false) {
+  const halfKv = longLike;
+  if (longLike && opts.halfKv === false) {
     throw new Error(
-      'halfKv is locked on for long mode on iPhone (an f32 K/V cache would double cache memory)'
+      `halfKv is locked on for ${mode} mode on iPhone (an f32 K/V cache would double cache memory)`
     );
   }
   if (mode === 'clip' && opts.steps !== 3) {
     throw new Error(`steps must be 3 (FastWan's fixed DMD schedule), got ${opts.steps}`);
   }
-  if (mode === 'long' && opts.steps !== 4) {
-    throw new Error(`steps must be 4 in long mode (4 forwards/block), got ${opts.steps}`);
+  if (longLike && opts.steps !== 4) {
+    throw new Error(`steps must be 4 in ${mode} mode (4 DMD forwards/block), got ${opts.steps}`);
   }
   if (!Number.isInteger(opts.seed) || opts.seed < 0) {
     throw new Error(`seed must be a non-negative integer, got ${opts.seed}`);

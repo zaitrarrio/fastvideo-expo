@@ -7,22 +7,22 @@ private final class GenerateContext {
   let core: FastwanEngineCore
   let encoder: FastwanVideoEncoder
   let cancelFlag: UnsafeMutablePointer<Int32>
-  /// Long mode: Stop finishes the current block and keeps the partial
-  /// video, so frames of that block must still be encoded even after
-  /// the cancel flag is set (the flag only stops the *next* block).
-  let isLong: Bool
+  /// Long/LongLive mode: Stop finishes the current block and keeps the
+  /// partial video, so frames of that block must still be encoded even
+  /// after the cancel flag is set (the flag only stops the *next* block).
+  let isLongLike: Bool
   var encoderFailed = false
 
   init(
     core: FastwanEngineCore,
     encoder: FastwanVideoEncoder,
     cancelFlag: UnsafeMutablePointer<Int32>,
-    isLong: Bool
+    isLongLike: Bool
   ) {
     self.core = core
     self.encoder = encoder
     self.cancelFlag = cancelFlag
-    self.isLong = isLong
+    self.isLongLike = isLongLike
   }
 
   var isCancelled: Bool { cancelFlag.pointee != 0 }
@@ -58,13 +58,13 @@ private func fastwanFrameCallback(
     context.cancelFlag.pointee = 1
     return
   }
-  // Long mode never aborts an append on the stop flag: the current
+  // Long/LongLive mode never aborts an append on the stop flag: the current
   // block's frames are part of the kept partial video. (The encoder's
   // own 60 s backpressure timeout still bounds the wait.)
   let appended = context.encoder.append(
     rgb: rgb, frameIndex: Int(frameIndex),
-    isCancelled: { context.isLong ? false : context.isCancelled })
-  if !appended && (context.isLong || !context.isCancelled) {
+    isCancelled: { context.isLongLike ? false : context.isCancelled })
+  if !appended && (context.isLongLike || !context.isCancelled) {
     context.encoderFailed = true
     context.cancelFlag.pointee = 1
   }
@@ -110,27 +110,42 @@ extension FastwanEngineCore {
       throw FastwanError.message("width, height, frames and steps must be positive")
     }
     // Mode / variant / selectors (the TS bridge validates too).
-    guard let variantInfo = Self.variantFiles[options.variant] else {
+    // ll4 is manifest-only: its causal/mobile flags come from the
+    // cached manifest entry prepareWeights downloaded, never a table.
+    let variantCausal: Bool
+    if let variantInfo = Self.variantFiles[options.variant] {
+      variantCausal = variantInfo.causal
+    } else if options.variant == "ll4" {
+      guard let spec = ditSpec(variant: "ll4") else {
+        throw FastwanError.message(
+          "LongLive ll4 weights are not downloaded and the manifest has no "
+            + "variants.ll4 entry cached — call prepareWeights(variant: ll4) first")
+      }
+      variantCausal = spec.causal ?? false
+    } else {
       throw FastwanError.message(
-        "Unknown FastWan variant '\(options.variant)' (expected f4/i8/f16/sf4/si8/sf16)")
+        "Unknown FastWan variant '\(options.variant)' (expected f4/i8/f16/sf4/si8/sf16/ll4)")
     }
-    let isLong = options.mode == "long"
-    guard options.mode == "clip" || isLong else {
-      throw FastwanError.message("mode must be 'clip' or 'long', got '\(options.mode)'")
-    }
-    guard variantInfo.causal == isLong else {
+    let isLongLive = options.mode == "longlive"
+    let isLongLike = options.mode == "long" || isLongLive
+    guard options.mode == "clip" || isLongLike else {
       throw FastwanError.message(
-        "variant \(options.variant) is a \(variantInfo.causal ? "long" : "clip") checkpoint "
+        "mode must be 'clip', 'long' or 'longlive', got '\(options.mode)'")
+    }
+    guard variantCausal == isLongLike else {
+      throw FastwanError.message(
+        "variant \(options.variant) is a \(variantCausal ? "causal" : "clip") checkpoint "
           + "and cannot run in \(options.mode) mode")
     }
     // iPhone support matrix (mirror of src/supportMatrix.ts; every layer
     // validates independently). Irrelevant cross-mode options are ignored,
     // never thrown on: halfKv in clip / attention in long leaking across
     // modes was a proven build-8 defect.
-    guard options.variant == (isLong ? "sf4" : "f4") else {
+    let matrixVariant = isLongLive ? "ll4" : isLongLike ? "sf4" : "f4"
+    guard options.variant == matrixVariant else {
       throw FastwanError.message(
         "variant \(options.variant) is not in the verified iPhone matrix "
-          + "(only \(isLong ? "sf4" : "f4") for \(options.mode); other variants are "
+          + "(only \(matrixVariant) for \(options.mode); other variants are "
           + "not phone-flagged and risk out-of-memory crashes)")
     }
     guard [0, 2].contains(options.upscale) else {
@@ -139,7 +154,7 @@ extension FastwanEngineCore {
           + "got \(options.upscale)")
     }
     let attentionCode: Int32 = 0 // auto; long ignores attention entirely
-    if !isLong && options.attention != "auto" {
+    if !isLongLike && options.attention != "auto" {
       throw FastwanError.message(
         "attention must be 'auto' on iPhone (auto resolves to dense at 17/33 frames), "
           + "got '\(options.attention)'")
@@ -149,21 +164,22 @@ extension FastwanEngineCore {
       throw FastwanError.message(
         "f16Mode must be 'off' on iPhone, got '\(options.f16Mode)'")
     }
-    if isLong && !options.halfKv {
+    if isLongLike && !options.halfKv {
       throw FastwanError.message(
-        "halfKv is locked on for long mode on iPhone "
+        "halfKv is locked on for \(options.mode) mode on iPhone "
           + "(an f32 K/V cache would double cache memory)")
     }
     // iPhone matrix geometry. Clip: 480x272, 17/33f, steps fixed at 3.
-    // Long: 320x192 165/321/477f or 480x272 165/321f, 4 forwards/block.
-    if isLong {
+    // Long/LongLive: 320x192 165/321/477f or 480x272 165/321f,
+    // 4 DMD forwards/block.
+    if isLongLike {
       let supportedFrames: [Int]
       switch (options.width, options.height) {
       case (320, 192): supportedFrames = [165, 321, 477]
       case (480, 272): supportedFrames = [165, 321]
       default:
         throw FastwanError.message(
-          "\(options.width)x\(options.height) is not a supported iPhone long size "
+          "\(options.width)x\(options.height) is not a supported iPhone \(options.mode) size "
             + "(supported: 320x192, 480x272)")
       }
       guard supportedFrames.contains(options.frames) else {
@@ -174,7 +190,7 @@ extension FastwanEngineCore {
       }
       guard options.steps == 4 else {
         throw FastwanError.message(
-          "steps must be 4 in long mode (4 forwards/block), got \(options.steps)")
+          "steps must be 4 in \(options.mode) mode (4 DMD forwards/block), got \(options.steps)")
       }
     } else {
       guard options.width == 480, options.height == 272 else {
@@ -257,7 +273,7 @@ extension FastwanEngineCore {
     let encoder = try FastwanVideoEncoder(
       outputURL: outputURL, width: options.width * scale, height: options.height * scale)
     let context = GenerateContext(
-      core: self, encoder: encoder, cancelFlag: cancelFlag, isLong: isLong)
+      core: self, encoder: encoder, cancelFlag: cancelFlag, isLongLike: isLongLike)
 
     // Create the Rust engine for this generation (loads/mmaps the weights).
     // Per-generation create/destroy keeps cancellation and failure states
@@ -301,13 +317,13 @@ extension FastwanEngineCore {
     // its own event so the panel can show/persist it even if the run
     // then crashes (jetsam/GPU) -- that is the phone-test evidence.
     let cacheFramesForDiagnostics: UInt32 =
-      isLong ? (options.width * options.height <= 320 * 192 ? 12 : 9) : 0
+      isLongLike ? (options.width * options.height <= 320 * 192 ? 12 : 9) : 0
     var diagBuf = [CChar](repeating: 0, count: 2048)
     var diagErrBuf = [CChar](repeating: 0, count: 1024)
     let diagCode: Int32 = diagBuf.withUnsafeMutableBufferPointer { diagPointer in
       diagErrBuf.withUnsafeMutableBufferPointer { diagErrPointer in
         fw_engine_diagnostics(
-          engine, isLong ? 1 : 0,
+          engine, isLongLive ? 2 : isLongLike ? 1 : 0,
           UInt32(options.width), UInt32(options.height), UInt32(options.frames),
           cacheFramesForDiagnostics,
           diagPointer.baseAddress, diagPointer.count,
@@ -319,16 +335,39 @@ extension FastwanEngineCore {
       : "diagnostics unavailable (code \(diagCode))"
     emitDiagnostics(diagnostics)
 
-    // Long-mode K/V cache (mobile, mirroring fastwan-web): half-KV is the
-    // caller's option (default on in the UI); cache 12 latent frames at
-    // 320x192, 9 at larger sizes (480x272 and 640x352), sink 3.
+    // Long/LongLive K/V cache (mobile, mirroring fastwan-web): half-KV
+    // is locked on; cache 12 latent frames at 320x192 (the LongLive
+    // 12-frame window), 9 at 480x272, sink 3.
     let cacheFrames: UInt32 = options.width * options.height <= 320 * 192 ? 12 : 9
     let ctx = Unmanaged.passUnretained(context).toOpaque()
     errBuf = [CChar](repeating: 0, count: 1024)
     let returnCode: Int32 = errBuf.withUnsafeMutableBufferPointer { errPointer in
       embeds.withUnsafeBytes { rawBuffer in
         let embedsPointer = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt16.self)
-        if isLong {
+        if isLongLike {
+          // Same signature/contracts; LongLive selects its preset and
+          // labels in Rust, SFwan the Self-Forcing preset.
+          if isLongLive {
+            return fw_engine_generate_longlive(
+              engine,
+              embedsPointer,
+              embeds.count / 2,
+              UInt32(seqLen),
+              UInt64(options.seed),
+              UInt32(options.width),
+              UInt32(options.height),
+              UInt32(options.frames),
+              cacheFrames,
+              3,
+              options.halfKv ? 1 : 0,
+              Int32(options.upscale),
+              ctx,
+              fastwanProgressCallback,
+              fastwanFrameCallback,
+              cancelFlag,
+              errPointer.baseAddress,
+              errPointer.count)
+          }
           return fw_engine_generate_long(
             engine,
             embedsPointer,
@@ -375,16 +414,16 @@ extension FastwanEngineCore {
       try? FileManager.default.removeItem(at: outputURL)
       throw encoder.lastError ?? FastwanError.message("Video encoding failed")
     }
-    // Long Stop semantics: the engine finished the current block and
+    // Long/LongLive Stop semantics: the engine finished the current block and
     // delivered its frames before returning FW_ERR_CANCELLED. Keep the
     // partial video when at least one frame was written; a stop before
     // the first block is a plain cancellation. Clip cancel discards.
-    let stopped = isLong && returnCode == 1 /* FW_ERR_CANCELLED */
+    let stopped = isLongLike && returnCode == 1 /* FW_ERR_CANCELLED */
       && encoder.framesWritten >= 1
     if !stopped && (cancelFlag.pointee != 0 || returnCode == 1) {
       // A completed long run can also see the flag set during its final
       // block; returnCode 0 there means the full video was delivered.
-      if !(isLong && returnCode == 0 && encoder.framesWritten == options.frames) {
+      if !(isLongLike && returnCode == 0 && encoder.framesWritten == options.frames) {
         encoder.cancel()
         try? FileManager.default.removeItem(at: outputURL)
         throw FastwanError.cancelled
@@ -397,7 +436,7 @@ extension FastwanEngineCore {
         "FastWan engine generation failed (code \(returnCode)): \(engineError ?? "unknown error")")
     }
     if !stopped {
-      // Exact count: clip decodes `frames`; long decodes 9 + 12k ==
+      // Exact count: clip decodes `frames`; long/LongLive decodes 9 + 12k ==
       // frames (9 first block, 12 per block after).
       guard encoder.framesWritten == options.frames else {
         encoder.cancel()

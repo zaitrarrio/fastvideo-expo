@@ -1,7 +1,8 @@
 # fastwan-engine (local Expo module)
 
 On-device FastWan2.1-T2V-1.3B (clip) + Self-Forcing Wan2.1-T2V-1.3B
-(long causal) video generation for the FastVideo app, with optional
+(long causal) + LongLive 1.0 (Wan2.1-T2V-1.3B + rank-256 LoRA merged,
+ll4) video generation for the FastVideo app, with optional
 Real-ESRGAN ×2 upscaling: a Rust staticlib engine (in `rust/`) driven
 from Swift through the Expo Modules API, with weights downloaded on
 first use. **iPhone support matrix only** — exactly the mobile matrix
@@ -12,18 +13,27 @@ fastwan.dev offers on phones, not desktop ranges:
 | Clip (FastWan, 3-step DMD) | f4 only | 480×272 | 17/33 frames | attention auto (=dense), f16 off, half-KV n/a |
 | Long (SFwan, Self-Forcing causal) | sf4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
 | Long (SFwan) | sf4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
-| Upscale (both modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
+| LongLive 1.0 | ll4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames (12-frame window), sink 3, half-KV locked on |
+| LongLive 1.0 | ll4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
+| Upscale (all modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
 
 Everything outside the matrix (i8/f16/si8/sf16, other sizes/lengths,
 ×4, attention dense/vsa, f16 kernels, half-KV off) is disabled in the
 app UI with reasons, clamped out of persisted settings, and rejected
 by the TS bridge, Swift, and Rust with a clear error. Irrelevant
-cross-mode options (`halfKv` in clip, `attention` in long) are stripped
-instead of throwing (a proven build-8 defect). LongLive is not an
-on-device mode: no weights are published for it in the manifest
-(f4/f16/i8/sf16/si8/sf4 only), its licence is non-commercial, and
-fastwan-rs has no LoRA loader/preset for it; on-device long is
-Self-Forcing and is never labelled LongLive.
+cross-mode options (`halfKv` in clip, `attention` in long/LongLive)
+are stripped instead of throwing (a proven build-8 defect). LongLive
+1.0 is a real on-device mode (`longlive`/`ll4`): its preset comes from
+pinned longlive-rs (`CausalConfig::longlive()`, rev 6b2d342, public
+repo) and is field-for-field the Self-Forcing causal rollout, so the
+merged ll4 weights run the existing `WanDit`/`CausalRollout` path on
+fastwan-wgpu — no second runtime stack, no on-device LoRA loader.
+SFwan weights are Self-Forcing and are never labelled LongLive (and
+vice versa: sf4 in LongLive mode and ll4 in long mode both reject).
+The ll4 file name and byte size are read from the weights manifest at
+runtime, never hardcoded; until `variants.ll4` is published at
+weights.fastwan.dev/v1/ (causal + mobile), prepareWeights for ll4
+fails with that exact message. Licence: CC BY-NC-SA.
 
 ## SFwan crash analysis (build 8) — proven vs inferred
 
@@ -82,8 +92,11 @@ and persisted across relaunch — read it back after any crash.
 Exclusions: local-engine/server modes, decode-only latents,
 self-test/bench diagnostics, Save PNG/WebM (MP4 save/share exists),
 MemRoPE/History-Forcing (no manifest variant), negative/CFG/i2v (do not
-exist), long re-prompt/extend (does not exist), LongLive on device
-(see above).
+exist), long re-prompt/extend (does not exist), LongLive mid-stream
+prompt switch (recache exists only in longlive-model's rollout, which
+retains clean latent history; fastwan's pinned `CausalRollout` exposes
+no recache, so it is excluded rather than faked), Infinity-RoPE,
+TriAttention, LongLive 2.0 5B, Plug, stories.
 **iOS only in v1** — Android registers a stub that reports
 `available: false` and rejects every operation; nothing fakes success.
 
@@ -129,7 +142,7 @@ prepareWeights(options?: { variant?, includeUpscaler? },
 listGallery(): Promise<Array<{ id: string, prompt: string }>>
 generateOnDevice(opts: { galleryId?: string, embedsBase64?: string, seqLen?: number,
     seed, width, height, frames, steps,
-    variant?: 'f4'|'sf4', mode?: 'clip'|'long', // iPhone matrix only
+    variant?: 'f4'|'sf4'|'ll4', mode?: 'clip'|'long'|'longlive', // iPhone matrix only
     upscale?: 0|2, attention?: 'auto',
     f16Mode?: 'off'|'on'|'attn-only', halfKv?: boolean },
   onProgress?: (p: { phase, fraction }) => void):
@@ -150,12 +163,15 @@ cancelGenerate(): Promise<void>  // clip: discard; long: stop, keep partial
 - `generateOnDevice` requires exactly one of `galleryId` (an `id` from
   `listGallery()`, i.e. the embed file name) or `embedsBase64` (raw
   little-endian f16, `seqLen × 4096`; `seqLen` is derived from the byte
-  length when omitted). Matrix only: clip f4 480×272 17/33f; long sf4 320×192
-  165/321/477f or 480×272 165/321f, half-KV locked on, upscale
-  off/×2, attention auto, f16 off. Outside-matrix rejects; irrelevant
-  cross-mode options are stripped. It resolves with a `file://` URI to
-  an MP4 in app storage (encoder dims include any upscale), the frames
-  written, and `stopped` (long Stop kept a partial video). It rejects on
+  length when omitted). Gallery embeds are the same UMT5 family for
+  LongLive, so gallery prompts are reused as-is; custom prompts use
+  the same encoder endpoint. Matrix only: clip f4 480×272 17/33f;
+  long sf4 / LongLive ll4 320×192 165/321/477f or 480×272 165/321f,
+  half-KV locked on, upscale off/×2, attention auto, f16 off.
+  Outside-matrix rejects; irrelevant cross-mode options are stripped.
+  It resolves with a `file://` URI to an MP4 in app storage (encoder
+  dims include any upscale), the frames written, and `stopped`
+  (long/LongLive Stop kept a partial video). It rejects on
   missing weights, unknown gallery id, encoder/engine failure, or clip
   cancellation.
 
@@ -171,6 +187,16 @@ Base URL `https://weights.fastwan.dev/v1/` (verified live 2026-12-14):
   bytes, `scale: 4`). Extra keys (`label`/`name`/`causal`/`mobile`) are
   tolerated by both parsers. The manifest carries no hash, so integrity
   is exact byte-size verification against the live manifest.
+- **LongLive integration point:** publish `variants.ll4` in that same
+  manifest as one merged f4 safetensors with `causal: true`,
+  `mobile: true`, and its real `file`/`bytes`. Nothing in the app
+  hardcodes the ll4 file name or size: TS (`EXPECTED_VARIANTS.ll4` is a
+  0-byte sentinel, `VARIANT_BYTES.ll4` is null), Swift (ll4 is a
+  manifest-only variant, no fallback table entry), and Rust (weights
+  load by path) all resolve it from the manifest at download time.
+  `prepareWeights({variant: 'll4'})` validates the entry's
+  causal/mobile flags before downloading; before publication it fails
+  naming the missing `variants.ll4` entry.
 - `gallery/gallery.json` — `{ prompts: [{ prompt, tokens, file }] }`,
   16 prompts. Embeddings are per-prompt safetensors files under
   `gallery/` (~4.3 MB total), each holding one F16 `prompt_embeds`
@@ -217,7 +243,11 @@ int fw_engine_generate2(handle, embeds, len, seq, seed, w, h, frames,
 int fw_engine_generate_long(handle, embeds, len, seq, seed, w, h, frames,
                             cache_frames, sink_frames, half_kv, upscale,
                             ctx, progress, frame, cancel, err, err_len);
-int fw_engine_diagnostics(handle, long_mode, w, h, frames, cache_frames,
+int fw_engine_generate_longlive(handle, embeds, len, seq, seed, w, h, frames,
+                                cache_frames, sink_frames, half_kv, upscale,
+                                ctx, progress, frame, cancel, err, err_len);
+int fw_engine_diagnostics(handle, long_mode, /* 0 clip, 1 long, 2 longlive */
+                          w, h, frames, cache_frames,
                           out, out_len, err, err_len);
 void fw_engine_destroy(void *handle);
 ```
@@ -227,7 +257,7 @@ Semantics the Swift side relies on:
 - `embeds_len` is the number of f16 elements (`seq_len * 4096`),
   `1 <= seq_len <= 512`; the engine zero-pads rows to 512 internally.
 - Clip geometry: width/height multiples of 16, frames `4n+1`, 3 DMD
-  steps fixed. Long geometry: multiples of 16, frames `9 + 12k` within
+  steps fixed. Long/LongLive geometry: multiples of 16, frames `9 + 12k` within
   9..969, cache must hold sink + one 3-latent-frame block. Upscale is
   0/2/4 and errors when no upscaler weights were loaded. The TS bridge,
   Swift, and Rust all validate this.

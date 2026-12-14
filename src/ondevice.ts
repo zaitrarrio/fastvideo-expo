@@ -29,7 +29,8 @@
 import {
   ALL_ATTENTION, ALL_CLIP_LENGTHS, ALL_F16_MODES, ALL_LONG_LENGTHS, ALL_SIZES,
   ALL_UPSCALES, cacheFramesFor, clampSelection, defaultSelection,
-  estimateOnDeviceMemoryBytes, formatMemoryEstimate, validateSelection,
+  estimateOnDeviceMemoryBytes, formatMemoryEstimate, isLongLikeMode,
+  validateSelection, variantModeOf,
   type AttentionMode, type F16Mode, type OnDeviceMode, type OnDeviceSelection,
   type SizeOption, type VariantKey,
 } from './supportMatrix.ts';
@@ -37,7 +38,8 @@ import {
 export {
   ALL_ATTENTION, ALL_CLIP_LENGTHS, ALL_F16_MODES, ALL_LONG_LENGTHS, ALL_SIZES,
   ALL_UPSCALES, cacheFramesFor, clampSelection, defaultSelection,
-  estimateOnDeviceMemoryBytes, formatMemoryEstimate, validateSelection,
+  estimateOnDeviceMemoryBytes, formatMemoryEstimate, isLongLikeMode,
+  validateSelection, variantModeOf,
 };
 export type { AttentionMode, F16Mode, OnDeviceMode, OnDeviceSelection, SizeOption, VariantKey };
 export {
@@ -55,35 +57,47 @@ export const EXPECTED_TOTAL_BYTES = EXPECTED_DIT_BYTES + EXPECTED_TAE_BYTES;
 export const EMBED_DIM = 4096;
 export const ON_DEVICE_DEFAULTS = { width: 480, height: 272, frames: 33, steps: 3 };
 export const ON_DEVICE_LONG_DEFAULTS = { width: 320, height: 192, frames: 165, steps: 4 };
+export const ON_DEVICE_LONGLIVE_DEFAULTS = { width: 320, height: 192, frames: 165, steps: 4 };
 
 // ---------- on-device modes (iPhone matrix: src/supportMatrix.ts) ----------
 
 export interface VariantInfo {
   key: VariantKey;
   label: string;
-  bytes: number; // DiT file size from the live manifest (2026-12-14)
+  /** DiT file size from the live manifest (2026-12-14). null for ll4:
+   *  its file name/size are read from the manifest at runtime. */
+  bytes: number | null;
   causal: boolean;
-  mobile: boolean; // manifest mobile:true (only f4 + sf4)
+  mobile: boolean; // manifest mobile:true (f4 + sf4 + ll4)
+  mode: OnDeviceMode;
 }
 export const CLIP_VARIANTS: VariantInfo[] = [
-  { key: 'f4', label: 'f4 · 4-bit', bytes: 877_080_928, causal: false, mobile: true },
-  { key: 'i8', label: 'i8 · int8', bytes: 1_562_717_184, causal: false, mobile: false },
-  { key: 'f16', label: 'f16', bytes: 2_979_733_280, causal: false, mobile: false },
+  { key: 'f4', label: 'f4 · 4-bit', bytes: 877_080_928, causal: false, mobile: true, mode: 'clip' },
+  { key: 'i8', label: 'i8 · int8', bytes: 1_562_717_184, causal: false, mobile: false, mode: 'clip' },
+  { key: 'f16', label: 'f16', bytes: 2_979_733_280, causal: false, mobile: false, mode: 'clip' },
 ];
 export const LONG_VARIANTS: VariantInfo[] = [
-  { key: 'sf4', label: 'sf4 · 4-bit', bytes: 837_162_584, causal: true, mobile: true },
-  { key: 'si8', label: 'si8 · int8', bytes: 1_489_624_408, causal: true, mobile: false },
-  { key: 'sf16', label: 'sf16 · f16', bytes: 2_838_076_944, causal: true, mobile: false },
+  { key: 'sf4', label: 'sf4 · 4-bit', bytes: 837_162_584, causal: true, mobile: true, mode: 'long' },
+  { key: 'si8', label: 'si8 · int8', bytes: 1_489_624_408, causal: true, mobile: false, mode: 'long' },
+  { key: 'sf16', label: 'sf16 · f16', bytes: 2_838_076_944, causal: true, mobile: false, mode: 'long' },
 ];
-export const ALL_VARIANTS: VariantInfo[] = [...CLIP_VARIANTS, ...LONG_VARIANTS];
+export const LONGLIVE_VARIANTS: VariantInfo[] = [
+  { key: 'll4', label: 'll4 · LongLive 1.0 4-bit', bytes: null, causal: true, mobile: true, mode: 'longlive' },
+];
+export const ALL_VARIANTS: VariantInfo[] = [...CLIP_VARIANTS, ...LONG_VARIANTS, ...LONGLIVE_VARIANTS];
 export function variantInfo(key: string): VariantInfo | undefined {
   return ALL_VARIANTS.find((v) => v.key === key);
 }
 export function variantsForMode(mode: OnDeviceMode): VariantInfo[] {
-  return mode === 'long' ? LONG_VARIANTS : CLIP_VARIANTS;
+  // Causal modes also list the other causal checkpoint(s) so they render
+  // disabled with a reason instead of silently disappearing (SFwan
+  // weights are not LongLive weights and vice versa).
+  if (mode === 'long') return [...LONG_VARIANTS, ...LONGLIVE_VARIANTS];
+  if (mode === 'longlive') return [...LONGLIVE_VARIANTS, ...LONG_VARIANTS];
+  return CLIP_VARIANTS;
 }
 export function defaultVariantForMode(mode: OnDeviceMode): VariantKey {
-  return mode === 'long' ? 'sf4' : 'f4';
+  return mode === 'longlive' ? 'll4' : mode === 'long' ? 'sf4' : 'f4';
 }
 
 export const CLIP_SIZES: SizeOption[] = ALL_SIZES;
@@ -97,7 +111,7 @@ export const CLIP_LENGTHS = ALL_CLIP_LENGTHS;
 /** All long lengths ever offered; unsupported render disabled. */
 export const LONG_LENGTHS = ALL_LONG_LENGTHS;
 export function lengthsForMode(mode: OnDeviceMode): number[] {
-  return mode === 'long' ? LONG_LENGTHS : CLIP_LENGTHS;
+  return isLongLikeMode(mode) ? LONG_LENGTHS : CLIP_LENGTHS;
 }
 export const UPSCALE_OPTIONS = ALL_UPSCALES;
 export type UpscaleOption = (typeof UPSCALE_OPTIONS)[number];
@@ -106,7 +120,7 @@ export function outputDims(sel: { width: number; height: number; upscale: number
   const scale = sel.upscale > 0 ? sel.upscale : 1;
   return { width: sel.width * scale, height: sel.height * scale };
 }
-/** Mobile K/V cache size in latent frames (sink is always 3); 0 if unsupported. */
+/** Mobile K/V cache size in latent frames for long/LongLive (sink 3); 0 if unsupported. */
 export function longCacheFrames(width: number, height: number): number {
   return cacheFramesFor('long', width, height);
 }
@@ -116,7 +130,8 @@ export function onDeviceWarnings(sel: OnDeviceSelection): string[] {
 }
 /** History/result label, e.g. "on-device long sf4 · 480×272 · 165f · ×2". */
 export function historyVariantLabel(sel: Pick<OnDeviceSelection, 'mode'|'variant'|'width'|'height'|'frames'|'upscale'> & { stopped?: boolean }): string {
-  const base = `on-device ${sel.mode} ${sel.variant} · ${sel.width}×${sel.height} · ${sel.frames}f` +
+  const modeLabel = sel.mode === 'longlive' ? 'LongLive' : sel.mode === 'long' ? 'long (SFwan)' : 'clip';
+  const base = `on-device ${modeLabel} ${sel.variant} · ${sel.width}×${sel.height} · ${sel.frames}f` +
     (sel.upscale > 0 ? ` · ×${sel.upscale}` : '');
   return sel.stopped ? `${base} · stopped (partial)` : base;
 }
@@ -250,7 +265,7 @@ export function weightsUiState(
     };
   }
   const includeUpscaler = state.includeUpscaler === true;
-  const expected = (state.expectedDitBytes || info?.bytes || EXPECTED_DIT_BYTES)
+  const expected = (state.expectedDitBytes || info?.bytes || (variant === 'll4' ? 0 : EXPECTED_DIT_BYTES))
     + (state.expectedTaeBytes || EXPECTED_TAE_BYTES)
     + (includeUpscaler ? (state.expectedUpscalerBytes || EXPECTED_UPSCALER_BYTES) : 0);
   const have = Math.max(0, state.ditBytes || 0) + Math.max(0, state.taeBytes || 0)
@@ -274,7 +289,9 @@ export function weightsUiState(
   return {
     kind: 'missing', fraction, canDownload: true, canGenerate: false,
     label: 'Weights not downloaded',
-    detail: `Download ${variantLabel} + TAEHV${upscalerNote} (~${formatBytes(expected)} total) from weights.fastwan.dev. One-time per variant; gallery prompts then work offline.`,
+    detail: variant === 'll4' && !state.expectedDitBytes
+      ? `Download ${variantLabel} + TAEHV${upscalerNote} from weights.fastwan.dev (the ll4 file name and size are read from the live manifest). One-time per variant; gallery prompts then work offline.`
+      : `Download ${variantLabel} + TAEHV${upscalerNote} (~${formatBytes(expected)} total) from weights.fastwan.dev. One-time per variant; gallery prompts then work offline.`,
   };
 }
 
@@ -306,8 +323,8 @@ export function generateGate(input: GateInput): Gate {
   if (input.variant && input.mode) {
     const info = variantInfo(input.variant);
     if (!info) return { ok: false, reason: `Unknown on-device variant '${input.variant}'.` };
-    if ((info.causal ? 'long' : 'clip') !== input.mode) {
-      return { ok: false, reason: `Variant ${input.variant} is a ${info.causal ? 'long' : 'clip'} checkpoint and cannot run in ${input.mode} mode.` };
+    if (info.mode !== input.mode) {
+      return { ok: false, reason: `Variant ${input.variant} is a ${info.mode} checkpoint and cannot run in ${input.mode} mode.` };
     }
   }
   if (input.selection) {
@@ -501,7 +518,7 @@ export async function runOnDeviceGenerate(
   // a validation throw (proven build-8 defect: halfKv sent in clip mode,
   // attention leaked clip -> long). Relevant unsupported values are
   // rejected against the matrix before the bridge is touched.
-  const mode: OnDeviceMode = opts.mode ?? (opts.variant === 'sf4' || opts.variant === 'si8' || opts.variant === 'sf16' ? 'long' : 'clip');
+  const mode: OnDeviceMode = opts.mode ?? (opts.variant ? variantModeOf(opts.variant) : 'clip');
   const selection = clampSelection({
     mode, variant: opts.variant, width: opts.width, height: opts.height,
     frames: opts.frames, upscale: opts.upscale, attention: opts.attention,
@@ -514,7 +531,7 @@ export async function runOnDeviceGenerate(
     upscale: opts.upscale ?? 0,
     attention: mode === 'clip' ? (opts.attention ?? 'auto') : 'auto',
     f16Mode: opts.f16Mode ?? 'off',
-    halfKv: mode === 'long' ? (opts.halfKv ?? true) : false,
+    halfKv: isLongLikeMode(mode) ? (opts.halfKv ?? true) : false,
   };
   const errors = validateSelection(requested);
   if (errors.length > 0) throw new Error(errors[0]);
@@ -529,18 +546,20 @@ export async function runOnDeviceGenerate(
 // ---------- persisted on-device settings (build-8 clamp on load) ----------
 
 export interface OdSettings {
-  clipVariant: VariantKey; longVariant: VariantKey;
+  clipVariant: VariantKey; longVariant: VariantKey; longliveVariant: VariantKey;
   upscale: number; attention: AttentionMode; f16Mode: F16Mode; halfKv: boolean;
   clipWidth: number; clipHeight: number; clipFrames: number;
   longWidth: number; longHeight: number; longFrames: number;
+  longliveWidth: number; longliveHeight: number; longliveFrames: number;
 }
 /** Safest defaults: clip f4 480×272×33; long sf4 320×192×165, upscale off,
  *  half-KV locked on, f16 off, attention auto. */
 export const OD_DEFAULT_SETTINGS: OdSettings = {
-  clipVariant: 'f4', longVariant: 'sf4', upscale: 0, attention: 'auto',
-  f16Mode: 'off', halfKv: true,
+  clipVariant: 'f4', longVariant: 'sf4', longliveVariant: 'll4', upscale: 0,
+  attention: 'auto', f16Mode: 'off', halfKv: true,
   clipWidth: 480, clipHeight: 272, clipFrames: 33,
   longWidth: 320, longHeight: 192, longFrames: 165,
+  longliveWidth: 320, longliveHeight: 192, longliveFrames: 165,
 };
 
 /**
@@ -562,23 +581,34 @@ export function clampOdSettings(raw: unknown): OdSettings {
     frames: r.longFrames, upscale: r.upscale, attention: r.attention,
     f16Mode: r.f16Mode, halfKv: r.halfKv,
   });
+  const longlive = clampSelection({
+    mode: 'longlive', variant: r.longliveVariant, width: r.longliveWidth,
+    height: r.longliveHeight, frames: r.longliveFrames, upscale: r.upscale,
+    attention: r.attention, f16Mode: r.f16Mode, halfKv: r.halfKv,
+  });
   return {
     clipVariant: clip.variant, longVariant: long.variant,
+    longliveVariant: longlive.variant,
     upscale: clip.upscale, attention: 'auto', f16Mode: 'off', halfKv: true,
     clipWidth: clip.width, clipHeight: clip.height, clipFrames: clip.frames,
     longWidth: long.width, longHeight: long.height, longFrames: long.frames,
+    longliveWidth: longlive.width, longliveHeight: longlive.height,
+    longliveFrames: longlive.frames,
   };
 }
 
 /** The full matrix selection for the active mode from persisted settings. */
 export function selectionForMode(settings: OdSettings, mode: OnDeviceMode): OnDeviceSelection {
-  return clampSelection(mode === 'long'
-    ? { mode, variant: settings.longVariant, width: settings.longWidth,
-        height: settings.longHeight, frames: settings.longFrames,
-        upscale: settings.upscale, attention: settings.attention,
-        f16Mode: settings.f16Mode, halfKv: settings.halfKv }
-    : { mode, variant: settings.clipVariant, width: settings.clipWidth,
-        height: settings.clipHeight, frames: settings.clipFrames,
-        upscale: settings.upscale, attention: settings.attention,
-        f16Mode: settings.f16Mode, halfKv: settings.halfKv });
+  const perMode = mode === 'longlive'
+    ? { variant: settings.longliveVariant, width: settings.longliveWidth,
+        height: settings.longliveHeight, frames: settings.longliveFrames }
+    : mode === 'long'
+      ? { variant: settings.longVariant, width: settings.longWidth,
+          height: settings.longHeight, frames: settings.longFrames }
+      : { variant: settings.clipVariant, width: settings.clipWidth,
+          height: settings.clipHeight, frames: settings.clipFrames };
+  return clampSelection({
+    mode, ...perMode, upscale: settings.upscale, attention: settings.attention,
+    f16Mode: settings.f16Mode, halfKv: settings.halfKv,
+  });
 }

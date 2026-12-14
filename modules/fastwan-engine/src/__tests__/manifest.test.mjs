@@ -166,6 +166,7 @@ test('parseManifest parses all variants + upscaler, tolerating extra keys', () =
   assert.equal(manifest.upscaler.scale, 4);
   assert.equal(variantMode('f4'), 'clip');
   assert.equal(variantMode('sf16'), 'long');
+  assert.equal(variantMode('ll4'), 'longlive');
   // Upscaler is optional in the manifest shape.
   const { upscaler, ...withoutUpscaler } = manifestFixture;
   assert.equal(parseManifest(withoutUpscaler).upscaler, undefined);
@@ -226,4 +227,63 @@ test('validateGenerateOptions: iPhone matrix long, leaks stripped', () => {
   // Generic long-length rule still exists for geometry math.
   assert.equal(isValidLongFrames(969), true);
   assert.equal(isValidLongFrames(49), false);
+});
+
+test('parseManifest reads ll4 file/bytes from the manifest (never hardcoded)', () => {
+  // Arbitrary fixture values: the parser must surface exactly what the
+  // manifest says, proving no ll4 file name/size is baked into code.
+  const withLl4 = {
+    ...manifestFixture,
+    variants: {
+      ...manifestFixture.variants,
+      ll4: { file: 'fixture-longlive-file.safetensors', bytes: 123456789, causal: true, mobile: true, label: 'LongLive 1.0' },
+    },
+  };
+  const manifest = parseManifest(withLl4);
+  assert.equal(manifest.variants.ll4.file, 'fixture-longlive-file.safetensors');
+  assert.equal(manifest.variants.ll4.bytes, 123456789);
+  assert.equal(manifest.variants.ll4.causal, true);
+  assert.equal(manifest.variants.ll4.mobile, true);
+});
+
+test('validateGenerateOptions: iPhone matrix LongLive, leaks stripped', () => {
+  const ll = { galleryId: 'x', seed: 1, width: 320, height: 192, frames: 165, steps: 4, mode: 'longlive' };
+  assert.equal(validateGenerateOptions(ll).variant, 'll4');
+  assert.equal(validateGenerateOptions({ ...ll, upscale: 2 }).upscale, 2);
+  // Mode derives from the variant when omitted.
+  assert.equal(validateGenerateOptions({ ...ll, mode: undefined, variant: 'll4' }).mode, 'longlive');
+  for (const [width, height, frames] of [
+    [320, 192, 165], [320, 192, 321], [320, 192, 477],
+    [480, 272, 165], [480, 272, 321],
+  ]) {
+    assert.equal(validateGenerateOptions({ ...ll, width, height, frames }).frames, frames);
+  }
+  for (const patch of [
+    { width: 640, height: 352 },
+    { width: 832, height: 480 },
+    { width: 480, height: 272, frames: 477 },
+    { frames: 969 },
+    { frames: 9 },
+    { variant: 'sf4' },
+    { variant: 'si8' },
+    { variant: 'f4' },
+    { upscale: 4 },
+    { f16Mode: 'on' },
+    { halfKv: false },
+  ]) {
+    assert.throws(
+      () => validateGenerateOptions({ ...ll, ...patch }),
+      /iPhone|not supported|cannot run/,
+      JSON.stringify(patch)
+    );
+  }
+  assert.throws(() => validateGenerateOptions({ ...ll, steps: 3 }), /steps must be 4 in longlive/);
+  const leaked = validateGenerateOptions({ ...ll, attention: 'vsa' });
+  assert.equal(leaked.attention, 'auto');
+  assert.equal(leaked.halfKv, true);
+  // ll4 cannot run as SFwan long, sf4 cannot run as LongLive.
+  assert.throws(
+    () => validateGenerateOptions({ ...ll, mode: 'long', variant: 'll4' }),
+    /cannot run in long mode/
+  );
 });

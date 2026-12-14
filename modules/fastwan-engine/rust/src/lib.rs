@@ -3,8 +3,10 @@
 //! route choice (native wgpu -> Metal on iOS) and build instructions.
 //!
 //! The generation loops mirror `fastwan-web`'s mobile `run()` (clip,
-//! 3-step DMD) and `run_long()` (Self-Forcing causal blocks over a K/V
-//! cache), plus the Real-ESRGAN upscaler, with the same mobile memory
+//! 3-step DMD) and `run_long()` (causal blocks over a K/V cache:
+//! Self-Forcing sf4 and LongLive 1.0 ll4, whose merged-LoRA weights run
+//! the identical rollout — see [`CausalKind`]), plus the Real-ESRGAN
+//! upscaler, with the same mobile memory
 //! settings — but synchronous: native wgpu has blocking readback, so
 //! there is no async plumbing, and cancellation/progress/frame delivery
 //! are plain callbacks between DMD steps, TAEHV chunks, and causal
@@ -63,6 +65,122 @@ pub const LONG_BLOCK_LATENT_FRAMES: usize = 3;
 const DEFAULT_CACHE_FRAMES: u32 = 12;
 /// VSA sparsity the web engine uses (`setAttention("vsa")`).
 const VSA_SPARSITY: f64 = 0.8;
+
+/// Which causal checkpoint a long rollout runs. Both are Wan2.1-T2V-1.3B
+/// causal generators over the same `WanDit` + `CausalRollout` on
+/// fastwan-wgpu; they differ in weights and in the preset source:
+///
+/// * Self-Forcing (sf4): `fastwan_model::CausalConfig::self_forcing()`.
+/// * LongLive 1.0 (ll4): Wan2.1-T2V-1.3B + rank-256 LoRA, merged
+///   offline into the single f4 safetensors the manifest publishes.
+///   Its preset is taken from the pinned longlive-rs
+///   (`longlive_model::CausalConfig::longlive()`, rev 6b2d342), which
+///   is field-for-field the Self-Forcing rollout (3-frame blocks,
+///   12-frame KV window, 3-frame sink, DMD timesteps 1000/750/500/250
+///   warped onto shift 5, window memory, guidance 1) — LongLive 1.0 is
+///   a weights difference, not a separate model type or runtime.
+///   `longlive_causal_config` maps that preset onto the fastwan
+///   `CausalConfig` and refuses anything it cannot honour exactly
+///   (Infinity-RoPE relative memory, TriAttention, UniPC, CFG, shot
+///   sinks: named exclusions, not silent approximations). Prompt-switch
+///   recache exists only in longlive-model's rollout (it retains clean
+///   latent history); fastwan's pinned `CausalRollout` exposes no
+///   recache, so mid-stream prompt switching is excluded on device
+///   rather than faked by restarting the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CausalKind {
+    SelfForcing,
+    LongLive,
+}
+
+impl CausalKind {
+    fn label(self) -> &'static str {
+        match self {
+            CausalKind::SelfForcing => "long",
+            CausalKind::LongLive => "longlive",
+        }
+    }
+}
+
+/// Diagnostics mode selector for `fw_engine_diagnostics`:
+/// 0 = clip, 1 = long (Self-Forcing), 2 = longlive (LongLive 1.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagMode {
+    Clip,
+    Long,
+    LongLive,
+}
+
+impl DiagMode {
+    fn from_code(code: c_int) -> Result<Self, String> {
+        match code {
+            0 => Ok(DiagMode::Clip),
+            1 => Ok(DiagMode::Long),
+            2 => Ok(DiagMode::LongLive),
+            other => Err(format!(
+                "diagnostics mode {other} is not supported (0 = clip, 1 = long, 2 = longlive)"
+            )),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            DiagMode::Clip => "clip",
+            DiagMode::Long => "long",
+            DiagMode::LongLive => "longlive",
+        }
+    }
+}
+
+/// Map the pinned longlive-rs LongLive 1.0 preset onto fastwan's
+/// `CausalConfig`, then apply the iPhone matrix cache/sink/half-KV.
+/// Fails loudly if the preset ever carries a feature this engine does
+/// not implement, instead of silently running a different rollout.
+fn longlive_causal_config(
+    cache_frames: usize,
+    sink_frames: usize,
+    half_kv: bool,
+) -> Result<CausalConfig, String> {
+    let preset = longlive_model::causal::CausalConfig::longlive();
+    use longlive_model::causal::{Memory as LlMemory, Sampler as LlSampler};
+    if preset.memory != LlMemory::Window {
+        return Err(format!(
+            "LongLive preset memory {:?} is not implemented on device (window only;              Infinity-RoPE/MemRoPE are excluded)",
+            preset.memory
+        ));
+    }
+    if preset.sampler != LlSampler::Dmd {
+        return Err(
+            "LongLive preset sampler is not DMD (UniPC is LongLive 2.0/Plug, excluded)".into(),
+        );
+    }
+    if preset.tri.is_some() {
+        return Err("TriAttention KV compression is not implemented on device".into());
+    }
+    if preset.kv_quant || preset.independent_first_frame || preset.shot_sink
+        || preset.shot_clean_recache || preset.guidance_scale != 1.0
+    {
+        return Err(
+            "LongLive preset carries a 2.0 feature (kv_quant / independent first frame /              shot sink / CFG) that is not implemented on device"
+                .into(),
+        );
+    }
+    if preset.block_frames != LONG_BLOCK_LATENT_FRAMES {
+        return Err(format!(
+            "LongLive preset block_frames {} != {LONG_BLOCK_LATENT_FRAMES}",
+            preset.block_frames
+        ));
+    }
+    let mut cfg = CausalConfig::self_forcing();
+    // Take the schedule from the LongLive preset itself, not from the
+    // Self-Forcing copy: if upstream ever retunes LongLive's ladder,
+    // this engine follows the pinned preset (and the unit test below
+    // pins the current equivalence).
+    cfg.block_frames = preset.block_frames;
+    cfg.timesteps = preset.timesteps;
+    cfg.cache_frames(cache_frames, sink_frames);
+    cfg.half_kv = half_kv;
+    Ok(cfg)
+}
 
 pub struct Engine {
     be: Wgpu,
@@ -143,10 +261,13 @@ fn validate_matrix_clip(
     Ok(())
 }
 
-/// Long matrix: sf4 (variant enforced in Swift/TS), 320x192
-/// 165/321/477f cache 12, 480x272 165/321f cache 9, sink 3, half-KV
-/// locked on, upscale off/x2, f16 off (enforced at create).
+/// Long/LongLive matrix: sf4/ll4 (variant enforced in Swift/TS),
+/// 320x192 165/321/477f cache 12, 480x272 165/321f cache 9, sink 3,
+/// half-KV locked on, upscale off/x2, f16 off (enforced at create).
+/// Identical geometry for both causal checkpoints.
+#[allow(clippy::too_many_arguments)]
 fn validate_matrix_long(
+    kind: CausalKind,
     width: u32,
     height: u32,
     frames: u32,
@@ -155,12 +276,13 @@ fn validate_matrix_long(
     half_kv: c_int,
     upscale: c_int,
 ) -> Result<(), String> {
+    let mode = kind.label();
     let (supported_frames, supported_cache): (&[u32], u32) = match (width, height) {
         (320, 192) => (&[165, 321, 477], 12),
         (480, 272) => (&[165, 321], 9),
         _ => {
             return Err(format!(
-                "{width}x{height} is not a supported iPhone long size \
+                "{width}x{height} is not a supported iPhone {mode} size \
                  (supported: 320x192, 480x272)"
             ))
         }
@@ -194,7 +316,7 @@ fn validate_matrix_long(
     }
     if half_kv == 0 {
         return Err(
-            "half_kv is locked on for long mode on iPhone \
+            "half_kv is locked on for {mode} mode on iPhone \
              (an f32 K/V cache would double cache memory)"
                 .into(),
         );
@@ -577,12 +699,13 @@ impl Engine {
     /// at the cache size the GPU actually supports.
     fn diagnostics(
         &self,
-        long: bool,
+        mode: DiagMode,
         width: u32,
         height: u32,
         frames: u32,
         cache_frames: u32,
     ) -> String {
+        let long = mode != DiagMode::Clip;
         let (strided, can_half) = self.be.kv_caps(self.cfg.head_dim);
         let cache = if long {
             if cache_frames == 0 {
@@ -610,7 +733,7 @@ impl Engine {
             strided,
             can_half,
             self.be.fault().as_deref().unwrap_or("none recorded"),
-            if long { "long" } else { "clip" },
+            mode.label(),
             width,
             height,
             frames,
@@ -876,7 +999,8 @@ impl Engine {
         cb.progress(1.0, &phase_done);
         Ok(())
     }
-    /// Long causal (Self-Forcing) generation, mirroring fastwan-web's
+    /// Long causal generation (Self-Forcing or LongLive 1.0; `kind`
+    /// selects the preset and labels), mirroring fastwan-web's
     /// `run_long` synchronously: blocks of 3 latent frames over a rolling
     /// K/V cache (4 denoise steps/block inside `CausalRollout`), each
     /// block TAEHV-decoded from the device latent and delivered before
@@ -888,6 +1012,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn generate_long(
         &mut self,
+        kind: CausalKind,
         embeds_f16: &[u16],
         seq_len: u32,
         seed: u64,
@@ -903,6 +1028,7 @@ impl Engine {
         let invalid = |m: String| (FW_ERR_INVALID_ARGUMENT, m);
         validate_embeds(embeds_f16.len(), seq_len).map_err(invalid)?;
         validate_matrix_long(
+            kind,
             width,
             height,
             frames,
@@ -945,12 +1071,21 @@ impl Engine {
         }
         let phase_preflight = std::ffi::CString::new("preflight").unwrap();
         cb.progress(0.0, &phase_preflight);
-        self.check_fault("long preflight")?;
+        self.check_fault(&format!("{} preflight", kind.label()))?;
 
         let be = &self.be;
-        let mut ccfg = CausalConfig::self_forcing();
-        ccfg.cache_frames(cache_frames, sink_frames);
-        ccfg.half_kv = half_kv != 0;
+        let ccfg = match kind {
+            CausalKind::SelfForcing => {
+                let mut cfg = CausalConfig::self_forcing();
+                cfg.cache_frames(cache_frames, sink_frames);
+                cfg.half_kv = half_kv != 0;
+                cfg
+            }
+            CausalKind::LongLive => {
+                longlive_causal_config(cache_frames, sink_frames, half_kv != 0)
+                    .map_err(|m| (FW_ERR_ENGINE, m))?
+            }
+        };
         // Binding pre-checks like the web engine: plan one block's
         // activations, plus one layer of the K/V cache.
         let block = Geometry {
@@ -981,10 +1116,11 @@ impl Engine {
             return Err((
                 FW_ERR_ENGINE,
                 format!(
-                    "{}x{} long video (cache {} latent frames{}) needs a {} MiB GPU buffer; \
+                    "{}x{} {} video (cache {} latent frames{}) needs a {} MiB GPU buffer; \
                      this device allows {} MiB ({}). Pick a smaller size or cache.",
                     g.width,
                     g.height,
+                    kind.label(),
                     cache_frames,
                     if kv_bytes == 2 { ", half-KV" } else { "" },
                     largest >> 20,
@@ -1020,7 +1156,7 @@ impl Engine {
             let x = roll
                 .next_block(be, &prompt)
                 .map_err(|e| (FW_ERR_ENGINE, format!("causal block {b}: {e}")))?;
-            self.check_fault(&format!("long block {b}"))?;
+            self.check_fault(&format!("{} block {b}", kind.label()))?;
             // Decode from the device latent: first block yields 9 pixel
             // frames (3 priming frames trimmed), later blocks 12 each,
             // totalling exactly `frames` = 9 + 12k.
@@ -1030,7 +1166,7 @@ impl Engine {
             let (count, h, w) = chunk.dims();
             let rgb = fastwan_core::backend::rgba_to_rgb(&rgba[..count * h * w * 4]);
             self.deliver_frames(&rgb, count, w, h, upscale, &mut delivered, cb);
-            self.check_fault(&format!("long block {b} decode"))?;
+            self.check_fault(&format!("{} block {b} decode", kind.label()))?;
             let done = delivered as f32 / g.frames as f32;
             cb.progress(0.01 + 0.98 * done.min(1.0), &phase_block);
         }
@@ -1309,12 +1445,12 @@ pub extern "C" fn fw_engine_generate2(
     )
 }
 
-/// See `include/fastwan_engine.h`. Long causal (Self-Forcing)
-/// generation; cancellation between blocks returns FW_ERR_CANCELLED
-/// with the partial video's frames already delivered.
-#[no_mangle]
+/// Shared causal entry plumbing for `fw_engine_generate_long`
+/// (Self-Forcing) and `fw_engine_generate_longlive` (LongLive 1.0):
+/// identical signature and contracts, different preset/labels.
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn fw_engine_generate_long(
+fn generate_causal_ffi(
+    kind: CausalKind,
     handle: *mut c_void,
     embeds_f16: *const u16,
     embeds_len: usize,
@@ -1347,6 +1483,7 @@ pub extern "C" fn fw_engine_generate_long(
         err_len,
         |engine, embeds, cb| {
             engine.generate_long(
+                kind,
                 embeds,
                 seq_len,
                 seed,
@@ -1360,6 +1497,72 @@ pub extern "C" fn fw_engine_generate_long(
                 cb,
             )
         },
+    )
+}
+
+/// See `include/fastwan_engine.h`. Long causal (Self-Forcing)
+/// generation; cancellation between blocks returns FW_ERR_CANCELLED
+/// with the partial video's frames already delivered.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fw_engine_generate_long(
+    handle: *mut c_void,
+    embeds_f16: *const u16,
+    embeds_len: usize,
+    seq_len: u32,
+    seed: u64,
+    width: u32,
+    height: u32,
+    frames: u32,
+    cache_frames: u32,
+    sink_frames: u32,
+    half_kv: c_int,
+    upscale: c_int,
+    ctx: *mut c_void,
+    progress_cb: ProgressCb,
+    frame_cb: FrameCb,
+    cancel_flag: *const c_int,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    generate_causal_ffi(
+        CausalKind::SelfForcing,
+        handle, embeds_f16, embeds_len, seq_len, seed, width, height,
+        frames, cache_frames, sink_frames, half_kv, upscale, ctx,
+        progress_cb, frame_cb, cancel_flag, err_buf, err_len,
+    )
+}
+
+/// See `include/fastwan_engine.h`. LongLive 1.0 generation (ll4 merged
+/// weights, preset from pinned longlive-rs); same contracts as
+/// `fw_engine_generate_long`, including Stop-keeps-partial.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fw_engine_generate_longlive(
+    handle: *mut c_void,
+    embeds_f16: *const u16,
+    embeds_len: usize,
+    seq_len: u32,
+    seed: u64,
+    width: u32,
+    height: u32,
+    frames: u32,
+    cache_frames: u32,
+    sink_frames: u32,
+    half_kv: c_int,
+    upscale: c_int,
+    ctx: *mut c_void,
+    progress_cb: ProgressCb,
+    frame_cb: FrameCb,
+    cancel_flag: *const c_int,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    generate_causal_ffi(
+        CausalKind::LongLive,
+        handle, embeds_f16, embeds_len, seq_len, seed, width, height,
+        frames, cache_frames, sink_frames, half_kv, upscale, ctx,
+        progress_cb, frame_cb, cancel_flag, err_buf, err_len,
     )
 }
 
@@ -1384,10 +1587,17 @@ pub extern "C" fn fw_engine_diagnostics(
         write_err(err_buf, err_len, "handle is NULL");
         return FW_ERR_INVALID_ARGUMENT;
     }
+    let mode = match DiagMode::from_code(long_mode) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            write_err(err_buf, err_len, &msg);
+            return FW_ERR_INVALID_ARGUMENT;
+        }
+    };
     // SAFETY: handle came from fw_engine_create{,2} and is unshared.
     let engine = unsafe { &*(handle as *const Engine) };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        engine.diagnostics(long_mode != 0, width, height, frames, cache_frames)
+        engine.diagnostics(mode, width, height, frames, cache_frames)
     }));
     match result {
         Ok(text) => {
@@ -1514,9 +1724,9 @@ mod tests {
         // Supported exactly.
         assert!(validate_matrix_clip(480, 272, 17, 0, 0).is_ok());
         assert!(validate_matrix_clip(480, 272, 33, 0, 2).is_ok());
-        assert!(validate_matrix_long(320, 192, 165, 12, 3, 1, 0).is_ok());
-        assert!(validate_matrix_long(320, 192, 477, 12, 3, 1, 2).is_ok());
-        assert!(validate_matrix_long(480, 272, 321, 9, 3, 1, 0).is_ok());
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 320, 192, 165, 12, 3, 1, 0).is_ok());
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 320, 192, 477, 12, 3, 1, 2).is_ok());
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 480, 272, 321, 9, 3, 1, 0).is_ok());
         // Every desktop-range combination is rejected, not warned.
         for (w, h, f) in [(832, 480, 81), (480, 832, 33), (640, 352, 33), (480, 272, 49), (480, 272, 81)] {
             assert!(validate_matrix_clip(w, h, f, 0, 0).is_err(), "clip {w}x{h}x{f}");
@@ -1531,11 +1741,11 @@ mod tests {
             (480, 272, 165, 12), // wrong cache for size
             (320, 192, 165, 9),
         ] {
-            assert!(validate_matrix_long(w, h, f, c, 3, 1, 0).is_err(), "long {w}x{h}x{f} c{c}");
+            assert!(validate_matrix_long(CausalKind::SelfForcing, w, h, f, c, 3, 1, 0).is_err(), "long {w}x{h}x{f} c{c}");
         }
-        assert!(validate_matrix_long(320, 192, 165, 12, 0, 1, 0).is_err()); // sink
-        assert!(validate_matrix_long(320, 192, 165, 12, 3, 0, 0).is_err()); // half-kv off
-        assert!(validate_matrix_long(320, 192, 165, 12, 3, 1, 4).is_err()); // x4
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 320, 192, 165, 12, 0, 1, 0).is_err()); // sink
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 320, 192, 165, 12, 3, 0, 0).is_err()); // half-kv off
+        assert!(validate_matrix_long(CausalKind::SelfForcing, 320, 192, 165, 12, 3, 1, 4).is_err()); // x4
     }
 
     #[test]
@@ -1569,4 +1779,82 @@ mod tests {
         assert!(validate_cache(12, 10).is_err());
         assert!(validate_cache(65, 3).is_err());
     }
+    #[test]
+    fn iphone_matrix_longlive_matches_long() {
+        // Same geometry/cache/sink/half-KV/upscale matrix as SFwan long.
+        for (w, h, f, c) in [
+            (320, 192, 165, 12),
+            (320, 192, 321, 12),
+            (320, 192, 477, 12),
+            (480, 272, 165, 9),
+            (480, 272, 321, 9),
+        ] {
+            assert!(
+                validate_matrix_long(CausalKind::LongLive, w, h, f, c, 3, 1, 0).is_ok(),
+                "longlive {w}x{h}x{f} c{c}"
+            );
+            assert!(
+                validate_matrix_long(CausalKind::LongLive, w, h, f, c, 3, 1, 2).is_ok(),
+                "longlive x2 {w}x{h}x{f} c{c}"
+            );
+        }
+        for (w, h, f, c) in [
+            (640, 352, 165, 9),
+            (832, 480, 165, 9),
+            (320, 192, 969, 12),
+            (480, 272, 477, 9),
+            (480, 272, 165, 12),
+            (320, 192, 165, 9),
+        ] {
+            assert!(
+                validate_matrix_long(CausalKind::LongLive, w, h, f, c, 3, 1, 0).is_err(),
+                "longlive {w}x{h}x{f} c{c}"
+            );
+        }
+        assert!(validate_matrix_long(CausalKind::LongLive, 320, 192, 165, 12, 0, 1, 0).is_err());
+        assert!(validate_matrix_long(CausalKind::LongLive, 320, 192, 165, 12, 3, 0, 0).is_err());
+        assert!(validate_matrix_long(CausalKind::LongLive, 320, 192, 165, 12, 3, 1, 4).is_err());
+        // Error labels name the mode, so a LongLive rejection never reads
+        // as an SFwan one (and vice versa).
+        let err = validate_matrix_long(CausalKind::LongLive, 640, 352, 165, 9, 3, 1, 0)
+            .unwrap_err();
+        assert!(err.contains("longlive"), "{err}");
+    }
+
+    #[test]
+    fn longlive_preset_is_the_self_forcing_rollout() {
+        // Pinned longlive-rs (6b2d342) CausalConfig::longlive() mapped
+        // onto fastwan's CausalConfig: identical block/schedule/cache
+        // shape to self_forcing() at the same matrix cache. This is the
+        // evidence that ll4 is a weights difference over the existing
+        // causal path, not a separate model type.
+        let ll = longlive_causal_config(12, 3, true).unwrap();
+        let mut sf = CausalConfig::self_forcing();
+        sf.cache_frames(12, 3);
+        sf.half_kv = true;
+        assert_eq!(ll.block_frames, 3);
+        assert_eq!(ll.block_frames, sf.block_frames);
+        assert_eq!(ll.cap_frames, sf.cap_frames);
+        assert_eq!(ll.sink_frames, sf.sink_frames);
+        assert_eq!(ll.timesteps, sf.timesteps);
+        assert_eq!(ll.timesteps.len(), 4);
+        assert_eq!(ll.half_kv, sf.half_kv);
+        // 480x272 matrix cache (9) applies on top of the preset window.
+        let ll9 = longlive_causal_config(9, 3, true).unwrap();
+        assert_eq!((ll9.cap_frames, ll9.sink_frames), (9, 3));
+        // The preset itself: 12-frame window, 3-frame sink.
+        let preset = longlive_model::causal::CausalConfig::longlive();
+        assert_eq!((preset.cap_frames, preset.sink_frames), (12, 3));
+    }
+
+    #[test]
+    fn diagnostics_mode_codes() {
+        assert_eq!(DiagMode::from_code(0), Ok(DiagMode::Clip));
+        assert_eq!(DiagMode::from_code(1), Ok(DiagMode::Long));
+        assert_eq!(DiagMode::from_code(2), Ok(DiagMode::LongLive));
+        assert!(DiagMode::from_code(3).is_err());
+        assert!(DiagMode::from_code(-1).is_err());
+        assert_eq!(CausalKind::LongLive.label(), "longlive");
+    }
+
 }

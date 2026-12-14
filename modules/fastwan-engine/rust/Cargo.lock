@@ -233,6 +233,7 @@ dependencies = [
  "fastwan-model",
  "fastwan-wgpu",
  "half",
+ "longlive-model",
 ]
 
 [[package]]
@@ -499,6 +500,37 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "longlive-core"
+version = "0.1.0"
+source = "git+https://github.com/zaitrarrio/longlive-rs?rev=6b2d342b1953d6a0a52339833a145721fd335096#6b2d342b1953d6a0a52339833a145721fd335096"
+dependencies = [
+ "half",
+ "memmap2",
+ "safetensors",
+ "thiserror",
+]
+
+[[package]]
+name = "longlive-cpu"
+version = "0.1.0"
+source = "git+https://github.com/zaitrarrio/longlive-rs?rev=6b2d342b1953d6a0a52339833a145721fd335096#6b2d342b1953d6a0a52339833a145721fd335096"
+dependencies = [
+ "half",
+ "longlive-core",
+ "rayon",
+]
+
+[[package]]
+name = "longlive-model"
+version = "0.1.0"
+source = "git+https://github.com/zaitrarrio/longlive-rs?rev=6b2d342b1953d6a0a52339833a145721fd335096#6b2d342b1953d6a0a52339833a145721fd335096"
+dependencies = [
+ "longlive-core",
+ "longlive-cpu",
+ "serde_json",
+]
 
 [[package]]
 name = "memchr"

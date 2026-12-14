@@ -18,7 +18,7 @@ import {
   attentionOptionState, cacheFramesFor, clampOdSettings,
   estimateOnDeviceMemoryBytes, f16OptionState, fetchCustomEmbeds, formatBytes,
   formatMemoryEstimate, framesOptionState, generateGate, halfKvOptionState,
-  historyVariantLabel, lengthsForMode, loadNativeBridge, nativeAvailable,
+  historyVariantLabel, isLongLikeMode, lengthsForMode, loadNativeBridge, nativeAvailable,
   onDeviceWarnings, outputDims, progressLabel, runOnDeviceGenerate,
   selectionForMode, sizeOptionState, sizesForMode, upscaleOptionState,
   variantInfo, variantOptionState, variantsForMode, weightsUiState,
@@ -79,7 +79,9 @@ export default function App() {
   const [apiKey, setApiKey] = useState('');
   const [demoMode, setDemoMode] = useState(false);
   const [health, setHealth] = useState('');
-  // On-device FastWan clip + SFwan long (default for both; other models stay remote).
+  // On-device FastWan clip + SFwan long (default for both; other models
+  // stay remote). LongLive 1.0 is on-device only (remote catalog entries
+  // are cli_only, not job-enabled).
   const [fastwanMode, setFastwanMode] = useState<'on-device' | 'remote'>('on-device');
   const [sfwanMode, setSfwanMode] = useState<'on-device' | 'remote'>('on-device');
   const [od, setOd] = useState<OdSettings>(OD_DEFAULTS);
@@ -94,15 +96,26 @@ export default function App() {
   const bridgeRef = useRef(loadNativeBridge());
   const bridge = bridgeRef.current;
   const onDevice = (model.id === 'fastwan' && fastwanMode === 'on-device')
-    || (model.id === 'sfwan' && sfwanMode === 'on-device');
-  const odMode: OnDeviceMode = model.id === 'sfwan' ? 'long' : 'clip';
-  const odVariant: VariantKey = odMode === 'long' ? od.longVariant : od.clipVariant;
-  const odWidth = odMode === 'long' ? od.longWidth : od.clipWidth;
-  const odHeight = odMode === 'long' ? od.longHeight : od.clipHeight;
-  const odFrames = odMode === 'long' ? od.longFrames : od.clipFrames;
+    || (model.id === 'sfwan' && sfwanMode === 'on-device')
+    || model.id === 'longlive';
+  const odMode: OnDeviceMode =
+    model.id === 'longlive' ? 'longlive' : model.id === 'sfwan' ? 'long' : 'clip';
+  const odLongLike = isLongLikeMode(odMode);
+  const odVariant: VariantKey = odMode === 'longlive' ? od.longliveVariant
+    : odMode === 'long' ? od.longVariant : od.clipVariant;
+  const odWidth = odMode === 'longlive' ? od.longliveWidth
+    : odMode === 'long' ? od.longWidth : od.clipWidth;
+  const odHeight = odMode === 'longlive' ? od.longliveHeight
+    : odMode === 'long' ? od.longHeight : od.clipHeight;
+  const odFrames = odMode === 'longlive' ? od.longliveFrames
+    : odMode === 'long' ? od.longFrames : od.clipFrames;
   const odSelection = selectionForMode(od, odMode);
   const odWarnings = onDeviceWarnings(odSelection);
-  const odEstimate = estimateOnDeviceMemoryBytes(odSelection);
+  // ll4 size comes from the manifest/weights state, never hardcoded.
+  const odEstimate = estimateOnDeviceMemoryBytes(
+    odSelection, undefined,
+    weights && weights.variant === odVariant && weights.expectedDitBytes > 0
+      ? weights.expectedDitBytes : undefined);
   const [diagnostics, setDiagnostics] = useState('');
   const odOut = outputDims(odSelection);
   const bridgeAvailable = nativeAvailable(bridge);
@@ -177,7 +190,7 @@ export default function App() {
     if (!bridge || downloading) return;
     const info = variantInfo(odVariant);
     setDownloading(true); setDownloadProgress(null);
-    setStatus(`Downloading on-device weights for ${odVariant}${info ? ` (~${formatBytes(info.bytes)} DiT)` : ''}${od.upscale > 0 ? ' + upscaler' : ''}…`);
+    setStatus(`Downloading on-device weights for ${odVariant}${info?.bytes ? ` (~${formatBytes(info.bytes)} DiT)` : ' (DiT file/size from the live manifest)'}${od.upscale > 0 ? ' + upscaler' : ''}…`);
     try {
       await bridge.prepareWeights(
         { variant: odVariant, includeUpscaler: od.upscale > 0 },
@@ -266,9 +279,9 @@ export default function App() {
       // attention is clip-only (leaking either was a proven build-8 throw).
       let opts: Parameters<typeof runOnDeviceGenerate>[2] = {
         seed, width: odWidth, height: odHeight, frames: odFrames,
-        steps: odMode === 'long' ? 4 : 3,
+        steps: odLongLike ? 4 : 3,
         variant: odVariant, mode: odMode, upscale: od.upscale, f16Mode: 'off',
-        ...(odMode === 'long' ? { halfKv: true } : { attention: 'auto' as AttentionMode }),
+        ...(odLongLike ? { halfKv: true } : { attention: 'auto' as AttentionMode }),
       };
       let promptText = '';
       if (promptSource === 'gallery') {
@@ -311,7 +324,7 @@ export default function App() {
   const cancelCurrent = () => {
     cancelRef.current = true;
     if (onDevice && bridge) bridge.cancelGenerate().catch(() => {});
-    setStatus(onDevice && odMode === 'long'
+    setStatus(onDevice && odLongLike
       ? 'Stopping after the current block — partial video will be kept…'
       : 'Cancelling…');
   };
@@ -321,10 +334,6 @@ export default function App() {
     persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, sfwanMode, od, next);
   };
   const generate = async () => {
-    if (model.id === 'longlive') {
-      setStatus('LongLive is unavailable: no on-device build, and its Studio catalog entries are cli_only (not job-enabled). Open SFwan long (Self-Forcing) instead.');
-      return;
-    }
     if (onDevice) { await generateOnDevice(); return; }
     if (!prompt.trim()) { Alert.alert('Prompt required'); return; }
     cancelRef.current = false;
@@ -391,10 +400,10 @@ export default function App() {
       <StatusBar style="light" />
       <Text style={styles.hero}>FastVideo</Text>
       <Text style={styles.sub}>
-        Debuting H3 · FastWan · SFwan · LTX-2.5 · LongLive. FastWan (clip) and
-        SFwan (long) generate ON DEVICE by default in the verified iPhone matrix,
-        with optional ×2 upscale; H3 · LTX run on remote GPU; LongLive is
-        unavailable (no on-device build, remote entries cli_only). Sizes are DiT-only.
+        Debuting H3 · FastWan · SFwan · LTX-2.5 · LongLive. FastWan (clip),
+        SFwan (long) and LongLive 1.0 generate ON DEVICE by default in the
+        verified iPhone matrix, with optional ×2 upscale; H3 · LTX run on
+        remote GPU. Sizes are DiT-only.
       </Text>
       {demoMode && !onDevice && <Text style={styles.demoBanner}>DEMO MODE — results are sample video, not model output (demo never applies to on-device generation)</Text>}
       {MODELS.map((m) => (
@@ -404,57 +413,38 @@ export default function App() {
           <Text style={styles.cardMeta}>{m.ditSize} · {m.runtime}</Text>
         </Pressable>
       ))}
-      {(model.id === 'fastwan' || model.id === 'sfwan') && (
+      {(model.id === 'fastwan' || model.id === 'sfwan' || model.id === 'longlive') && (
         <>
           <Text style={styles.h2}>{model.name} mode</Text>
           <View style={styles.row}>
             <Chip label="On device" active={onDevice}
               onPress={() => {
                 if (model.id === 'sfwan') { setSfwanMode('on-device'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, 'on-device'); }
-                else { setFastwanMode('on-device'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'on-device'); }
+                else if (model.id === 'fastwan') { setFastwanMode('on-device'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'on-device'); }
               }} />
-            <Chip label="Remote (Studio)" active={!onDevice}
+            <Chip label="Remote (Studio)" active={!onDevice} disabled={model.id === 'longlive'}
               onPress={() => {
                 if (model.id === 'sfwan') { setSfwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, 'remote'); }
-                else { setFastwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'remote'); }
+                else if (model.id === 'fastwan') { setFastwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'remote'); }
               }} />
           </View>
+          {model.id === 'longlive' && (
+            <Text style={styles.disabledReason}>
+              Remote LongLive is not job-enabled (Studio catalog entries are
+              cli_only); LongLive 1.0 runs on device here. SFwan weights are
+              Self-Forcing and are never labelled LongLive.
+            </Text>
+          )}
           {onDevice && (
             <Text style={styles.status}>
-              {odMode === 'long'
-                ? 'Long causal Self-Forcing on device: 3 latent frames/block, 4 forwards/block, KV cache. Stop finishes the current block and keeps the partial video. No re-prompt/extend.'
-                : 'Clip on device: 3-step DMD. Cancel discards the clip.'}
+              {odMode === 'longlive'
+                ? 'LongLive 1.0 on device: 3 latent frames/block, 4 DMD steps/block, 12-frame KV window, 3-frame sink. Stop finishes the current block and keeps the partial video. No mid-stream prompt switch, Infinity-RoPE, or TriAttention on device.'
+                : odMode === 'long'
+                  ? 'Long causal Self-Forcing on device: 3 latent frames/block, 4 forwards/block, KV cache. Stop finishes the current block and keeps the partial video. No re-prompt/extend.'
+                  : 'Clip on device: 3-step DMD. Cancel discards the clip.'}
             </Text>
           )}
         </>
-      )}
-      {model.id === 'longlive' && (
-        <View style={styles.panel}>
-          <Text style={styles.cardTitle}>LongLive availability</Text>
-          <View style={styles.row}>
-            <Chip label="On device" disabled onPress={() => {}} />
-            <Chip label="Remote (Studio)" disabled onPress={() => {}} />
-          </View>
-          <Text style={styles.gateNote}>
-            On-device LongLive isn't available: weights not converted/published for
-            this engine yet, non-commercial licence. On-device long mode is Self-Forcing.
-          </Text>
-          <Text style={styles.gateNote}>
-            Remote LongLive is not job-enabled either: both Studio catalog entries
-            (longlive2-rs, longlive-rs-1.0) are cli_only and the longlive engine is
-            serve: false (verified against the live catalog). SFwan weights are
-            Self-Forcing and are never labelled LongLive.
-          </Text>
-          <Pressable style={styles.generate} onPress={() => {
-            const sfwan = MODELS.find((m) => m.id === 'sfwan');
-            if (sfwan) selectModel(sfwan);
-            setSfwanMode('on-device');
-            persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, 'on-device');
-            setStatus('SFwan long (Self-Forcing) on device — safest first run: sf4 320×192, 165 frames, upscale off.');
-          }}>
-            <Text style={styles.generateText}>Open SFwan long (Self-Forcing) instead</Text>
-          </Pressable>
-        </View>
       )}
       {onDevice && (
         <View style={styles.panel}>
@@ -464,7 +454,9 @@ export default function App() {
             <Pressable style={[styles.generate, downloading && styles.generateBusy]} onPress={downloadWeights} disabled={downloading}>
               <Text style={styles.generateText}>{downloading
                 ? 'Downloading weights…'
-                : `Download ${odVariant} weights (~${formatBytes((variantInfo(odVariant)?.bytes ?? 0) + 22_642_902 + (od.upscale > 0 ? 2_490_032 : 0))})`}</Text>
+                : variantInfo(odVariant)?.bytes == null && !(weights?.expectedDitBytes)
+                  ? `Download ${odVariant} weights (DiT size from manifest + TAEHV${od.upscale > 0 ? ' + upscaler' : ''})`
+                  : `Download ${odVariant} weights (~${formatBytes((variantInfo(odVariant)?.bytes ?? weights?.expectedDitBytes ?? 0) + 22_642_902 + (od.upscale > 0 ? 2_490_032 : 0))})`}</Text>
             </Pressable>
           )}
           {downloading && downloadProgress && (
@@ -479,9 +471,10 @@ export default function App() {
               const state = variantOptionState(odMode, v.key);
               return (
                 <Chip key={v.key} disabled={!state.supported}
-                  label={`${v.label} · ${formatBytes(v.bytes)}${v.mobile ? '' : ' · not phone-flagged'}`}
+                  label={`${v.label} · ${v.bytes != null ? formatBytes(v.bytes) : 'size from manifest'}${v.mobile ? '' : ' · not phone-flagged'}`}
                   active={odVariant === v.key}
-                  onPress={() => updateOd(odMode === 'long' ? { longVariant: v.key } : { clipVariant: v.key })} />
+                  onPress={() => updateOd(odMode === 'longlive' ? { longliveVariant: v.key }
+                    : odMode === 'long' ? { longVariant: v.key } : { clipVariant: v.key })} />
               );
             })}
           </View>
@@ -492,9 +485,11 @@ export default function App() {
               <Chip key={size.label} label={size.label}
                 disabled={!sizeOptionState(odMode, size.width, size.height).supported}
                 active={odWidth === size.width && odHeight === size.height}
-                onPress={() => updateOd(odMode === 'long'
-                  ? { longWidth: size.width, longHeight: size.height }
-                  : { clipWidth: size.width, clipHeight: size.height })} />
+                onPress={() => updateOd(odMode === 'longlive'
+                  ? { longliveWidth: size.width, longliveHeight: size.height }
+                  : odMode === 'long'
+                    ? { longWidth: size.width, longHeight: size.height }
+                    : { clipWidth: size.width, clipHeight: size.height })} />
             ))}
           </View>
           <DisabledReasons reasons={sizesForMode(odMode).map((z) => sizeOptionState(odMode, z.width, z.height).reason)} />
@@ -504,7 +499,8 @@ export default function App() {
               <Chip key={f} label={`${f} frames · ~${Math.round(f / 16)}s`}
                 disabled={!framesOptionState(odMode, odWidth, odHeight, f).supported}
                 active={odFrames === f}
-                onPress={() => updateOd(odMode === 'long' ? { longFrames: f } : { clipFrames: f })} />
+                onPress={() => updateOd(odMode === 'longlive' ? { longliveFrames: f }
+                  : odMode === 'long' ? { longFrames: f } : { clipFrames: f })} />
             ))}
           </View>
           <DisabledReasons reasons={lengthsForMode(odMode).map((f) => framesOptionState(odMode, odWidth, odHeight, f).reason)} />
@@ -527,7 +523,7 @@ export default function App() {
           ))}
           <Text style={styles.diagnostics}>
             Diagnostics: {odMode} {odVariant} {odWidth}×{odHeight} {odFrames}f
-            {odMode === 'long' ? ` · K/V cache ${cacheFramesFor('long', odWidth, odHeight)} latent frames, sink 3, half-KV locked on` : ''}
+            {odLongLike ? ` · K/V cache ${cacheFramesFor(odMode, odWidth, odHeight)} latent frames, sink 3, half-KV locked on` : ''}
             {' · '}{formatMemoryEstimate(odEstimate)}
           </Text>
           <Text style={styles.diagnostics}>
@@ -564,7 +560,7 @@ export default function App() {
           <DisabledReasons reasons={(['off', 'on', 'attn-only'] as F16Mode[]).map((f) => f16OptionState(f).reason)} />
           <Text style={styles.label}>Half-KV (16-bit K/V cache)</Text>
           <View style={styles.row}>
-            <Chip label="On" active={odMode === 'long'}
+            <Chip label="On" active={odLongLike}
               disabled={!halfKvOptionState(odMode, true).supported}
               onPress={() => updateOd({ halfKv: true })} />
             <Chip label="Off" active={odMode === 'clip'}
@@ -639,15 +635,14 @@ export default function App() {
           <NumField label="Seed" value={seed} onChange={setSeed} />
         </View>
       )}
-      <Pressable style={[styles.generate, busy && styles.generateBusy, model.id === 'longlive' && styles.generateDisabled]}
-        disabled={model.id === 'longlive'} onPress={busy ? cancelCurrent : generate}>
-        <Text style={styles.generateText}>{model.id === 'longlive'
-          ? 'LongLive unavailable (see above)'
-          : busy
-            ? (onDevice && odMode === 'long' ? 'Stop (keep partial)' : 'Cancel')
-            : onDevice
-              ? (odMode === 'long' ? 'Generate long video on device' : 'Generate clip on device')
-              : `Generate with ${model.name}`}</Text>
+      <Pressable style={[styles.generate, busy && styles.generateBusy]}
+        onPress={busy ? cancelCurrent : generate}>
+        <Text style={styles.generateText}>{busy
+          ? (onDevice && odLongLike ? 'Stop (keep partial)' : 'Cancel')
+          : onDevice
+            ? (odMode === 'longlive' ? 'Generate LongLive video on device'
+              : odMode === 'long' ? 'Generate long video on device' : 'Generate clip on device')
+            : `Generate with ${model.name}`}</Text>
       </Pressable>
       <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} /></View>
       <Text style={styles.status}>{status}{busy ? ` · ${elapsed}s` : ''}</Text>

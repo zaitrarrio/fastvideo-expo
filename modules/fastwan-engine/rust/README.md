@@ -5,7 +5,14 @@ Rust crate (`staticlib` + `rlib`) exposing a small C ABI
 [zaitrarrio/fastwan-rs](https://github.com/zaitrarrio/fastwan-rs) pinned at
 rev `e04cd1401560518b094777a0d05cc5ead7c56f05` (verified main tip,
 2026-12-14; the repo is **public**, so EAS can fetch the git dependencies
-with no credentials). The Swift side downloads the weights, parses the
+with no credentials), plus the LongLive 1.0 preset from
+[zaitrarrio/longlive-rs](https://github.com/zaitrarrio/longlive-rs) pinned
+at rev `6b2d342b1953d6a0a52339833a145721fd335096` (also public, verified
+2026-12-14). Only `longlive-model`'s `CausalConfig::longlive()` preset is
+consumed — it is field-for-field the Self-Forcing causal rollout
+(3-frame blocks, 12-frame KV window, 3-frame sink, 4 DMD steps), and the
+merged ll4 weights load through the existing `WanDit`/`CausalRollout`
+path. The separate longlive-core/model/wgpu runtime is not linked. The Swift side downloads the weights, parses the
 gallery embedding file, calls this library on a background queue, receives
 packed RGB8 frames, and encodes the MP4. Nothing here does networking.
 
@@ -17,13 +24,18 @@ desktop ranges are rejected with a clear error, not warned through):
 | Clip (FastWan, 3-step DMD) | f4 only | 480×272 | 17/33 frames | attention auto (=dense), f16 off, half-KV n/a |
 | Long (SFwan, Self-Forcing causal) | sf4 only | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
 | Long (SFwan) | sf4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
-| Upscale (both modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
+| LongLive 1.0 | ll4 only (merged LoRA, manifest file/bytes) | 320×192 | 165/321/477 frames | K/V cache 12 latent frames, sink 3, half-KV locked on |
+| LongLive 1.0 | ll4 only | 480×272 | 165/321 frames | K/V cache 9 latent frames, sink 3, half-KV locked on |
+| Upscale (all modes) | Real-ESRGAN realesr-animevideov3 | output = size ×2 | — | off or ×2 only; frames stream to MP4 one at a time |
 
 Exclusions: local-engine/server modes, decode-only latents,
 self-test/bench diagnostics, Save PNG/WebM, MemRoPE/History-Forcing
 (no manifest variant), negative/CFG/i2v, re-prompt/extend, LongLive
-(no published weights for this engine, non-commercial licence, no
-LoRA loader/preset in fastwan-rs; on-device long is Self-Forcing).
+mid-stream prompt switch (recache lives only in longlive-model's
+rollout; fastwan's pinned `CausalRollout` has no recache — excluded,
+not faked), Infinity-RoPE, TriAttention, LongLive 2.0 5B, Plug,
+stories. LongLive 1.0 weights are CC BY-NC-SA; ll4 is the merged-LoRA
+f4 file named by the weights manifest (never hardcoded here).
 
 ## SFwan crash analysis (build 8) — proven vs inferred
 
@@ -133,7 +145,12 @@ int fw_engine_generate2(handle, embeds, len, seq, seed, w, h, frames,
 int fw_engine_generate_long(handle, embeds, len, seq, seed, w, h, frames,
                             cache_frames, sink_frames, half_kv, upscale,
                             ctx, progress, frame, cancel, err, err_len);
-int fw_engine_diagnostics(handle, long_mode, w, h, frames, cache_frames,
+int fw_engine_generate_longlive(handle, embeds, len, seq, seed, w, h, frames,
+                                cache_frames, sink_frames, half_kv, upscale,
+                                ctx, progress, frame, cancel, err, err_len);
+                                // same contracts; LongLive preset/labels
+int fw_engine_diagnostics(handle, long_mode, /* 0 clip, 1 long, 2 longlive */
+                          w, h, frames, cache_frames,
                           out, out_len, err, err_len);
 void fw_engine_destroy(void *handle);
 ```
@@ -152,7 +169,7 @@ void fw_engine_destroy(void *handle);
   (ladder `[1000, 757, 522]`; the legacy entry point takes steps 0/3).
   Attention auto = VSA sparsity 0.8 only at ≥81 frames on a VSA
   checkpoint, dense otherwise (the engine's own rule).
-- Long: width/height multiples of 16, frames `9 + 12k` within 9..969
+- Long/LongLive: width/height multiples of 16, frames `9 + 12k` within 9..969
   (blocks of 3 latent frames decode to 9 pixel frames first, then
   12/block, totalling exactly `frames`), `cache_frames` 0 = default 12,
   cache must hold sink + one block, `half_kv` stores the cache 16-bit
@@ -170,7 +187,7 @@ void fw_engine_destroy(void *handle);
   in `[0, 1]`.
 - Cancellation: set `*cancel_flag` non-zero from any thread. Clip stops
   at the next step/chunk boundary and returns `1` (caller discards).
-  Long checks only between blocks: the current block finishes, its
+  Long/LongLive checks only between blocks: the current block finishes, its
   frames are delivered, then `1` is returned with the partial video in
   the caller's hands (caller keeps it). All calls block; use a
   background queue, one handle per concurrent generation.
@@ -203,7 +220,7 @@ Confirmed from `fastwan-web`'s `read_embeds` + `WanConfig::fastwan_1_3b`
 | Binding check | `plan().largest_binding` (+ cache layer / upscale frame) vs device `max_binding()` | Refuses un-bindable sizes before denoising, with the limits in the error. |
 | f16 math kernels | off only (matrix; create rejects otherwise) | Weights are still f16/quantized; the optional `shader-f16` math path stays off until phone-verified. |
 | Attention (clip) | auto only (matrix) | Auto resolves to dense at 17/33f, including via the legacy entry point. |
-| Half-KV (long) | locked on; refusal if kv_caps says unavailable | 16-bit K/V cache halves cache memory. Silent f32 fallback (double memory) is refused pre-allocation with the estimate. |
+| Half-KV (long/LongLive) | locked on; refusal if kv_caps says unavailable | 16-bit K/V cache halves cache memory. Silent f32 fallback (double memory) is refused pre-allocation with the estimate. |
 | Upscale batch | 1 frame | Web mobile batch; bounds upscale memory by one frame at any length. |
 
 ## Building the staticlib for iOS
@@ -264,21 +281,24 @@ cargo build --release --target aarch64-apple-ios   # on a Mac / EAS worker
 ```
 
 Then: link into the Expo module, load real weights on a phone, generate
-clip + long from a gallery embedding (sf4 320×192×165 upscale off first, then step up; with/without ×2 upscale,
-and a stopped long run), and compare against the web engine's output
+clip + long + LongLive from a gallery embedding (sf4 and ll4
+320×192×165 upscale off first, then step up; with/without ×2 upscale,
+and a stopped causal run), and compare against the web engine's output
 for the same seed/embedding. **On-device generation is not claimed
 working until that phone check passes.**
 
 ## Known gaps
 
-- No VAE decoder, no LoRA, no MemRoPE/History-Forcing, no
-  negative/CFG/i2v, no re-prompt/extend — see the exclusions at the top.
+- No VAE decoder, no on-device LoRA loading (ll4 is merged offline),
+  no MemRoPE/History-Forcing, no negative/CFG/i2v, no
+  re-prompt/extend, no LongLive prompt-switch recache — see the
+  exclusions at the top.
 - Clip step count is fixed at 3 by the DMD schedule; long is 4
   forwards/block. The ABI rejects other counts.
 - f16 kernels default off; on/attn-only are exposed to measure on
   device, not defaults to flip blind.
 - Cancellation granularity is one DMD step / TAEHV chunk (clip) or one
-  causal block (long — by design, so Stop keeps whole blocks).
+  causal block (long/LongLive — by design, so Stop keeps whole blocks).
 - Peak memory on device is unmeasured; the preflight estimate is a
   floor (smallest long config ≳1.7 GB). Native iOS jetsam limits and
   the increased-memory entitlement are the real test — phone retest

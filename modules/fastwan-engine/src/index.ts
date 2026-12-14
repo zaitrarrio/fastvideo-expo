@@ -25,6 +25,7 @@ export type {
 } from './manifest';
 export {
   CLIP_VARIANT_KEYS,
+  LONGLIVE_VARIANT_KEYS,
   EMBED_DIM,
   EXPECTED_DIT_BYTES,
   EXPECTED_TAE_BYTES,
@@ -63,7 +64,7 @@ export type GenerateResult = {
   diagnostics?: string;
   /** Frames actually written (== requested, or fewer for a stopped long run). */
   framesWritten: number;
-  /** Long mode only: true when Stop ended the run early and this is the partial video. */
+  /** Long/LongLive mode only: true when Stop ended the run early and this is the partial video. */
   stopped: boolean;
 };
 
@@ -127,7 +128,9 @@ function requireNative(): FastwanEngineNativeModule {
 /**
  * On-disk weights state. When the native engine is unavailable this reports
  * `missing` with the expected sizes from the published manifest, so the UI
- * can render download affordances (disabled) instead of crashing.
+ * can render download affordances (disabled) instead of crashing. For ll4
+ * the expected DiT size is 0 until the live manifest has been read (its
+ * file/bytes are manifest-only, never hardcoded).
  */
 export async function getWeightsState(
   variant: VariantKey = 'f4',
@@ -151,7 +154,8 @@ export async function getWeightsState(
 
 /**
  * Download-on-first-use: fetches the manifest, then the selected DiT
- * variant (f4 ~877 MB by default; i8/f16/sf4/si8/sf16 per `variant`),
+ * variant (f4 ~877 MB by default; sf4 Self-Forcing, ll4 LongLive 1.0
+ * whose file name/size come from the manifest at runtime),
  * the TAE decoder (~23 MB), optionally the Real-ESRGAN upscaler
  * (2.49 MB, `includeUpscaler`), gallery.json and all 16 gallery embed
  * files (~4.3 MB) into app storage, verifying exact byte sizes.
@@ -169,9 +173,9 @@ export async function prepareWeights(
   const onProgress =
     typeof optionsOrOnProgress === 'function' ? optionsOrOnProgress : maybeOnProgress;
   const variant = options.variant ?? 'f4';
-  if (variant !== 'f4' && variant !== 'sf4') {
+  if (variant !== 'f4' && variant !== 'sf4' && variant !== 'll4') {
     throw new Error(
-      `variant ${variant} is not in the verified iPhone matrix (only f4/sf4); refusing to download it`
+      `variant ${variant} is not in the verified iPhone matrix (only f4/sf4/ll4); refusing to download it`
     );
   }
   const native = requireNative();
@@ -209,15 +213,16 @@ export async function listGallery(): Promise<GalleryPrompt[]> {
 
 /**
  * Generate a video entirely on device, iPhone matrix only: clip (3-step
- * DMD, f4, 480x272, 17/33f) or long causal Self-Forcing (sf4, 320x192
- * 165/321/477f or 480x272 165/321f, half-KV on), optionally upscaled x2
+ * DMD, f4, 480x272, 17/33f), long causal Self-Forcing (sf4) or LongLive
+ * 1.0 (ll4, merged LoRA; both 320x192 165/321/477f or 480x272
+ * 165/321f, half-KV on), optionally upscaled x2
  * with Real-ESRGAN. Unsupported combinations reject with a clear error;
  * irrelevant cross-mode options (halfKv in clip, attention in long) are
  * stripped instead of throwing. Exactly one of `galleryId` (from
  * listGallery) or `embedsBase64` (raw little-endian f16, seqLen x 4096;
  * seqLen is derived from the byte length when omitted) must be given.
  * Resolves with a file:// URI to an H.264 MP4 (16 fps) in app storage,
- * the frames written, and (long mode) whether Stop ended it early with
+ * the frames written, and (long/LongLive mode) whether Stop ended it early with
  * a partial video kept. Rejects with a clear error when weights are
  * missing, the gallery id is unknown, a clip is cancelled via
  * cancelGenerate(), or the native engine is unavailable.
@@ -238,7 +243,7 @@ export async function generateOnDevice(
   }
 }
 
-/** Cancel/stop the in-flight generateOnDevice call, if any. Clip: discard. Long: finish the current block and keep the partial video. No-op otherwise. */
+/** Cancel/stop the in-flight generateOnDevice call, if any. Clip: discard. Long/LongLive: finish the current block and keep the partial video. No-op otherwise. */
 export async function cancelGenerate(): Promise<void> {
   if (!isNativeAvailable() || nativeModule === null) {
     return;

@@ -29,7 +29,7 @@ struct FastwanWeightsState {
 struct FastwanGenerateResult {
   var videoUri: String
   var framesWritten: Int
-  /// Long mode: Stop ended the run early; videoUri is the partial video.
+  /// Long/LongLive mode: Stop ended the run early; videoUri is partial.
   var stopped: Bool
   /// Native diagnostics line (adapter limits, kv_caps, memory estimate).
   var diagnostics: String = ""
@@ -49,9 +49,9 @@ struct FastwanGenerateOptions {
   var height: Int
   var frames: Int
   var steps: Int
-  /// DiT variant key: clip f4/i8/f16, long sf4/si8/sf16.
+  /// DiT variant key: clip f4/i8/f16, long sf4/si8/sf16, LongLive ll4.
   var variant: String
-  /// "clip" or "long" (must match the variant's causal flag).
+  /// "clip", "long" or "longlive" (must match the variant).
   var mode: String
   /// Real-ESRGAN upscale: 0 (off), 2, or 4.
   var upscale: Int
@@ -59,7 +59,7 @@ struct FastwanGenerateOptions {
   var attention: String
   /// f16 math kernels: "off", "on", or "attn-only".
   var f16Mode: String
-  /// Long only: 16-bit K/V cache.
+  /// Long/LongLive only: 16-bit K/V cache.
   var halfKv: Bool
 }
 
@@ -78,10 +78,16 @@ final class FastwanEngineCore {
   static let embedDim = 4096
 
   /// DiT variants from the live manifest (verified 2026-12-14): clip
-  /// f4/i8/f16, long causal sf4/si8/sf16. Only f4 and sf4 carry the
+  /// f4/i8/f16, long causal sf4/si8/sf16. f4 and sf4 carry the
   /// manifest's `mobile: true` flag. prepareWeights() re-reads the live
   /// manifest and verifies against the sizes found there; these are the
   /// pre-fetch fallback. Variant files coexist in weights/.
+  ///
+  /// ll4 (LongLive 1.0, merged LoRA, f4, causal/mobile) is deliberately
+  /// NOT in this table: its file name and byte size are read from the
+  /// live manifest at runtime, never hardcoded. Until the manifest has
+  /// been fetched (prepareWeights), ll4 weights state reports missing
+  /// with expectedDiTBytes 0.
   static let variantFiles: [String: (file: String, bytes: Int64, causal: Bool, mobile: Bool)] = [
     "f4": ("fastwan-1.3b-f4.safetensors", 877_080_928, false, true),
     "i8": ("fastwan-1.3b-i8.safetensors", 1_562_717_184, false, false),
@@ -90,6 +96,15 @@ final class FastwanEngineCore {
     "si8": ("self-forcing-1.3b-i8.safetensors", 1_489_624_408, true, false),
     "sf16": ("self-forcing-1.3b-f16.safetensors", 2_838_076_944, true, false),
   ]
+
+  /// Variants whose file/bytes exist only in the live manifest.
+  static let manifestOnlyVariants: Set<String> = ["ll4"]
+  /// Every variant key this build knows about.
+  static var knownVariants: Set<String> {
+    Set(variantFiles.keys).union(manifestOnlyVariants)
+  }
+  /// Variants in the verified iPhone matrix (downloadable on device).
+  static let matrixVariants: Set<String> = ["f4", "sf4", "ll4"]
 
   typealias EventSink = (_ eventName: String, _ payload: [String: Any?]) -> Void
   private let eventSink: EventSink
@@ -373,20 +388,35 @@ final class FastwanEngineCore {
   }
 
   private func prepareWeightsSync(variant: String, includeUpscaler: Bool) throws {
-    guard Self.variantFiles[variant] != nil else {
+    guard Self.knownVariants.contains(variant) else {
       throw FastwanError.message(
-        "Unknown FastWan variant '\(variant)' (expected f4/i8/f16/sf4/si8/sf16)")
+        "Unknown FastWan variant '\(variant)' (expected f4/i8/f16/sf4/si8/sf16/ll4)")
     }
-    guard variant == "f4" || variant == "sf4" else {
+    guard Self.matrixVariants.contains(variant) else {
       throw FastwanError.message(
-        "variant \(variant) is not in the verified iPhone matrix (only f4/sf4); "
+        "variant \(variant) is not in the verified iPhone matrix (only f4/sf4/ll4); "
           + "refusing to download it")
     }
     try ensureDirectories()
     emitWeightsProgress(phase: "manifest", downloaded: 0, total: 1, force: true)
     let manifest = try fetchManifest()
     guard let dit = manifest.variants[variant] else {
-      throw FastwanError.message("FastWan manifest has no variants.\(variant) entry")
+      throw FastwanError.message(
+        variant == "ll4"
+          ? "FastWan manifest has no variants.ll4 entry yet — LongLive 1.0 "
+            + "weights are not published at weights.fastwan.dev/v1/ (the ll4 "
+            + "file name and size are read from the manifest when they land)"
+          : "FastWan manifest has no variants.\(variant) entry")
+    }
+    // The manifest entry must describe the checkpoint this mode runs:
+    // f4 is the non-causal clip DiT; sf4/ll4 are causal + mobile. A
+    // mismatch means the published file is not what the UI labelled.
+    let expectedCausal = variant != "f4"
+    guard (dit.causal ?? false) == expectedCausal, dit.mobile == true else {
+      throw FastwanError.message(
+        "FastWan manifest variants.\(variant) is causal=\(dit.causal ?? false) "
+          + "mobile=\(dit.mobile ?? false), expected causal=\(expectedCausal) "
+          + "mobile=true; refusing to download it as \(variant)")
     }
     if includeUpscaler && manifest.upscaler == nil {
       throw FastwanError.message("FastWan manifest has no upscaler entry")

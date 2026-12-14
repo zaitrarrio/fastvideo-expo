@@ -9,11 +9,17 @@
 // verification first (memory: the smallest long config is already
 // ≳1.7 GB resident; see estimateOnDeviceMemoryBytes).
 //
+// LongLive 1.0 (mode 'longlive', variant 'll4': Wan2.1-T2V-1.3B +
+// rank-256 LoRA merged, f4) shares the long matrix exactly. Its DiT
+// file/bytes come from the weights manifest at runtime (null below).
+//
 // Pure logic, no RN/Expo imports: unit-tested with node --test, so keep
 // the TypeScript erasable-only.
 
-export type OnDeviceMode = 'clip' | 'long';
-export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16';
+export type OnDeviceMode = 'clip' | 'long' | 'longlive';
+export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16' | 'll4';
+/** Long causal modes (SFwan Self-Forcing + LongLive 1.0): same phone matrix. */
+export function isLongLikeMode(mode: OnDeviceMode): boolean { return mode !== 'clip'; }
 export type AttentionMode = 'auto' | 'dense' | 'vsa';
 export type F16Mode = 'off' | 'on' | 'attn-only';
 
@@ -28,12 +34,12 @@ export interface OnDeviceSelection {
   upscale: number;
   attention: AttentionMode;
   f16Mode: F16Mode;
-  /** Long only. Locked ON in the matrix; always false for clip. */
+  /** Long/LongLive only. Locked ON in the matrix; always false for clip. */
   halfKv: boolean;
 }
 
 /** Every variant that exists in the weights manifest (for disabled chips). */
-export const ALL_VARIANT_KEYS: VariantKey[] = ['f4', 'i8', 'f16', 'sf4', 'si8', 'sf16'];
+export const ALL_VARIANT_KEYS: VariantKey[] = ['f4', 'i8', 'f16', 'sf4', 'si8', 'sf16', 'll4'];
 /** Every size build 8 offered (for disabled chips). */
 export const ALL_SIZES: SizeOption[] = [
   { width: 320, height: 192, label: '320×192' },
@@ -48,14 +54,20 @@ export const ALL_UPSCALES = [0, 2, 4];
 export const ALL_ATTENTION: AttentionMode[] = ['auto', 'dense', 'vsa'];
 export const ALL_F16_MODES: F16Mode[] = ['off', 'on', 'attn-only'];
 
-/** DiT file sizes from the live weights manifest (2026-12-14). */
-export const VARIANT_BYTES: Record<VariantKey, number> = {
+/**
+ * DiT file sizes from the live weights manifest (2026-12-14).
+ * `ll4` (LongLive 1.0, merged LoRA, f4) is null on purpose: its file
+ * name and byte size are read from the manifest at runtime when the
+ * weights are published, never hardcoded here.
+ */
+export const VARIANT_BYTES: Record<VariantKey, number | null> = {
   f4: 877_080_928,
   i8: 1_562_717_184,
   f16: 2_979_733_280,
   sf4: 837_162_584,
   si8: 1_489_624_408,
   sf16: 2_838_076_944,
+  ll4: null,
 };
 export const TAE_BYTES = 22_642_902;
 export const UPSCALER_BYTES = 2_490_032;
@@ -87,15 +99,28 @@ export const SUPPORT_MATRIX: Record<OnDeviceMode, ModeMatrix> = {
     defaultSize: { width: 320, height: 192 },
     defaultFrames: 165,
   },
+  // LongLive 1.0 (ll4, merged rank-256 LoRA): exactly the long phone
+  // matrix — 3-frame blocks, 12-frame KV window at 320x192 (9 at
+  // 480x272), 3-frame sink, half-KV locked, x2 upscale max.
+  longlive: {
+    variant: 'll4',
+    sizes: [
+      { width: 320, height: 192, frames: [165, 321, 477], cacheFrames: 12 },
+      { width: 480, height: 272, frames: [165, 321], cacheFrames: 9 },
+    ],
+    defaultSize: { width: 320, height: 192 },
+    defaultFrames: 165,
+  },
 };
 
-/** Sink frames kept forever in the long K/V cache (mobile setting). */
+/** Sink frames kept forever in the long/LongLive K/V cache (mobile setting). */
 export const LONG_SINK_FRAMES = 3;
 
 export function isVariantKey(value: unknown): value is VariantKey {
   return typeof value === 'string' && (ALL_VARIANT_KEYS as string[]).includes(value);
 }
 export function variantModeOf(variant: VariantKey): OnDeviceMode {
+  if (variant === 'll4') return 'longlive';
   return variant.startsWith('sf') || variant === 'si8' ? 'long' : 'clip';
 }
 export function defaultVariantForMode(mode: OnDeviceMode): VariantKey {
@@ -110,7 +135,7 @@ export function supportedFrames(mode: OnDeviceMode, width: number, height: numbe
   const size = SUPPORT_MATRIX[mode].sizes.find((s) => s.width === width && s.height === height);
   return size ? [...size.frames] : [];
 }
-/** K/V cache latent frames for a supported long size (0 for clip/unsupported). */
+/** K/V cache latent frames for a supported long/LongLive size (0 for clip/unsupported). */
 export function cacheFramesFor(mode: OnDeviceMode, width: number, height: number): number {
   const size = SUPPORT_MATRIX[mode].sizes.find((s) => s.width === width && s.height === height);
   return size ? size.cacheFrames : 0;
@@ -125,9 +150,11 @@ export function variantOptionState(mode: OnDeviceMode, variant: VariantKey): Opt
     return no(`${variant} is a ${variantModeOf(variant)} checkpoint and cannot run in ${mode} mode.`);
   }
   if (variant !== SUPPORT_MATRIX[mode].variant) {
+    const bytes = VARIANT_BYTES[variant];
     return no(
-      `${variant} is not phone-flagged in the weights manifest (only f4/sf4 are) and its ` +
-      `DiT alone is ${(VARIANT_BYTES[variant] / 1e9).toFixed(2)} GB. ${MATRIX_REASON}`);
+      `${variant} is not phone-flagged in the weights manifest (only f4/sf4/ll4 are)` +
+      (bytes != null ? ` and its DiT alone is ${(bytes / 1e9).toFixed(2)} GB` : '') +
+      `. ${MATRIX_REASON}`);
   }
   return ok;
 }
@@ -151,8 +178,8 @@ export function upscaleOptionState(upscale: number): OptionState {
   return no(`×${upscale} upscale is not in the iPhone matrix (off or ×2 only). ${MATRIX_REASON}`);
 }
 export function attentionOptionState(mode: OnDeviceMode, attention: AttentionMode): OptionState {
-  if (mode === 'long') {
-    return no('Attention selection does not apply to long mode — the causal path is always dense.');
+  if (isLongLikeMode(mode)) {
+    return no(`Attention selection does not apply to ${mode} mode — the causal path is always dense.`);
   }
   if (attention === 'auto') return ok;
   return no(
@@ -169,7 +196,7 @@ export function halfKvOptionState(mode: OnDeviceMode, halfKv: boolean): OptionSt
   }
   if (halfKv) return ok;
   return no(
-    'Half-KV is locked on for long mode on iPhone — an f32 K/V cache would double ' +
+    `Half-KV is locked on for ${mode} mode on iPhone — an f32 K/V cache would double ` +
     `cache memory (≳1 GB at 480×272). ${MATRIX_REASON}`);
 }
 
@@ -190,7 +217,7 @@ export function validateSelection(sel: OnDeviceSelection): string[] {
     f16OptionState(sel.f16Mode),
   ];
   if (sel.mode === 'clip') checks.push(attentionOptionState(sel.mode, sel.attention));
-  if (sel.mode === 'long') checks.push(halfKvOptionState(sel.mode, sel.halfKv));
+  if (isLongLikeMode(sel.mode)) checks.push(halfKvOptionState(sel.mode, sel.halfKv));
   for (const check of checks) {
     if (!check.supported && check.reason && !errors.includes(check.reason)) {
       errors.push(check.reason);
@@ -218,11 +245,12 @@ function clampFrames(mode: OnDeviceMode, width: number, height: number, frames: 
  * selection into the matrix. Changing one control re-validates the
  * dependent ones through this same function: e.g. size 480×272 with
  * 477 frames clamps frames to 321. Irrelevant options are normalized
- * away (clip halfKv -> false, long attention -> 'auto') so they can
+ * away (clip halfKv -> false, long/LongLive attention -> 'auto') so they can
  * never leak into the bridge.
  */
 export function clampSelection(input: Partial<OnDeviceSelection> | null | undefined): OnDeviceSelection {
-  const mode: OnDeviceMode = input?.mode === 'long' ? 'long' : 'clip';
+  const mode: OnDeviceMode =
+    input?.mode === 'long' || input?.mode === 'longlive' ? input.mode : 'clip';
   const matrix = SUPPORT_MATRIX[mode];
   const variant = isVariantKey(input?.variant) && variantOptionState(mode, input.variant).supported
     ? input.variant
@@ -241,7 +269,7 @@ export function clampSelection(input: Partial<OnDeviceSelection> | null | undefi
     upscale: input?.upscale === 2 ? 2 : input?.upscale === 4 ? 2 : 0,
     attention: 'auto',
     f16Mode: 'off',
-    halfKv: mode === 'long',
+    halfKv: isLongLikeMode(mode),
   };
 }
 
@@ -251,6 +279,10 @@ export function defaultSelection(mode: OnDeviceMode): OnDeviceSelection {
 
 export interface MemoryEstimate {
   weightsBytes: number;
+  /** False when the DiT size is manifest-only and not known yet (ll4
+   *  before the manifest is fetched): weightsBytes/totalBytes then
+   *  exclude the DiT and are a floor, not the full estimate. */
+  ditBytesKnown: boolean;
   kvCacheBytes: number;
   crossKvBytes: number;
   workspaceBytes: number;
@@ -279,46 +311,55 @@ const TEXT_LEN = 512;
  */
 export function estimateOnDeviceMemoryBytes(
   sel: OnDeviceSelection,
-  halfKvActual: boolean = sel.mode === 'long',
+  halfKvActual: boolean = isLongLikeMode(sel.mode),
+  /** DiT bytes from the live manifest / weights state, when known.
+   *  Overrides the table (required for ll4, whose size is never
+   *  hardcoded); pass weights.expectedDitBytes when it is > 0. */
+  ditBytesOverride?: number,
 ): MemoryEstimate {
-  const weightsBytes = VARIANT_BYTES[sel.variant] + TAE_BYTES +
+  const longLike = isLongLikeMode(sel.mode);
+  const ditBytes = ditBytesOverride != null && ditBytesOverride > 0
+    ? ditBytesOverride
+    : VARIANT_BYTES[sel.variant];
+  const weightsBytes = (ditBytes ?? 0) + TAE_BYTES +
     (sel.upscale > 0 ? UPSCALER_BYTES : 0);
-  const cacheFrames = sel.mode === 'long' ? cacheFramesFor(sel.mode, sel.width, sel.height) : 0;
+  const cacheFrames = longLike ? cacheFramesFor(sel.mode, sel.width, sel.height) : 0;
   const latentH = sel.height / 8;
   const latentW = sel.width / 8;
   const tokensPerFrame = (latentH / 2) * (latentW / 2);
-  const kvCacheBytes = sel.mode === 'long'
+  const kvCacheBytes = longLike
     ? LAYERS * 2 * cacheFrames * tokensPerFrame * DIM * (halfKvActual ? 2 : 4)
     : 0;
   const crossKvBytes = LAYERS * 2 * TEXT_LEN * DIM * 4;
   // DiT workspace (fastwan-core plan::dit_activation_bytes, f32 acts):
-  // clip runs all latent frames at once, long runs one 3-frame block.
-  const latentFrames = sel.mode === 'long' ? 3 : (sel.frames - 1) / 4 + 1;
+  // clip runs all latent frames at once, long/LongLive one 3-frame block.
+  const latentFrames = longLike ? 3 : (sel.frames - 1) / 4 + 1;
   const tokens = latentFrames * tokensPerFrame;
   const ffnChunk = Math.min(tokens, 1024);
   const ditElems = 10 * tokens * DIM + ffnChunk * FFN_DIM + tokens * 64 +
     3 * 16 * latentFrames * latentH * latentW;
-  const ditBytes = ditElems * 4 + tokens * HEAD_DIM * 4;
+  const ditWorkspaceBytes = ditElems * 4 + tokens * HEAD_DIM * 4;
   // TAEHV decode peak (plan::decode_peak_bytes, widths [256,128,64,64],
   // tgrow [1,2,2]): clip decodes 1 latent frame/chunk, long 3.
-  const decodeChunk = sel.mode === 'long' ? 3 : 1;
+  const decodeChunk = longLike ? 3 : 1;
   const px = latentH * latentW;
   const s0 = decodeChunk * 256 * px;
   const s1 = decodeChunk * 1 * 128 * 4 * px;
   const s2 = decodeChunk * 2 * 64 * 16 * px;
   const out = decodeChunk * 4 * 64 * 64 * px;
   const decodeBytes = Math.max(5 * s0, 5 * s1, 5 * s2, s2 + 2 * out) * 4;
-  // Long keeps the rollout workspace resident while decoding a block;
+  // Long/LongLive keeps the rollout workspace resident while decoding;
   // clip frees the DiT workspace before decode.
-  const workspaceBytes = sel.mode === 'long' ? ditBytes + decodeBytes : Math.max(ditBytes, decodeBytes);
+  const workspaceBytes = longLike ? ditWorkspaceBytes + decodeBytes : Math.max(ditWorkspaceBytes, decodeBytes);
   return {
     weightsBytes,
+    ditBytesKnown: ditBytes != null,
     kvCacheBytes,
     crossKvBytes,
     workspaceBytes,
     totalBytes: weightsBytes + kvCacheBytes + crossKvBytes + workspaceBytes,
     cacheFrames,
-    halfKvAssumed: sel.mode === 'long' ? halfKvActual : false,
+    halfKvAssumed: longLike ? halfKvActual : false,
   };
 }
 
@@ -327,6 +368,9 @@ export function formatMemoryEstimate(est: MemoryEstimate): string {
   const kv = est.kvCacheBytes > 0
     ? `K/V cache ${gb(est.kvCacheBytes)} (${est.cacheFrames} latent frames, ${est.halfKvAssumed ? 'half-KV' : 'f32 — half-KV unavailable'}) + `
     : '';
+  const ditNote = est.ditBytesKnown
+    ? ''
+    : ' + LongLive DiT (file size read from the weights manifest at download; not included above)';
   return `est. resident ≳${gb(est.totalBytes)} = weights ${gb(est.weightsBytes)} + ${kv}` +
-    `cross-K/V ${gb(est.crossKvBytes)} + workspace/decode ${gb(est.workspaceBytes)}`;
+    `cross-K/V ${gb(est.crossKvBytes)} + workspace/decode ${gb(est.workspaceBytes)}${ditNote}`;
 }

@@ -42,6 +42,11 @@ extern "C" {
 #define FW_LONG_MIN_FRAMES 9
 #define FW_LONG_MAX_FRAMES 969
 
+/* fw_engine_diagnostics long_mode: 0 clip, 1 long, 2 longlive. */
+#define FW_DIAG_CLIP 0
+#define FW_DIAG_LONG 1
+#define FW_DIAG_LONGLIVE 2
+
 typedef void (*fw_progress_cb)(void *ctx, float progress, const char *phase);
 typedef void (*fw_frame_cb)(void *ctx, const uint8_t *rgb, uint32_t width,
                             uint32_t height, uint32_t frame_index);
@@ -76,6 +81,15 @@ int fw_engine_generate_long(void *handle, const uint16_t *embeds_f16,
                             void *ctx, fw_progress_cb progress_cb,
                             fw_frame_cb frame_cb, volatile int *cancel_flag,
                             char *err_buf, size_t err_len);
+
+int fw_engine_generate_longlive(void *handle, const uint16_t *embeds_f16,
+                                size_t embeds_len, uint32_t seq_len,
+                                uint64_t seed, uint32_t width, uint32_t height,
+                                uint32_t frames, uint32_t cache_frames,
+                                uint32_t sink_frames, int half_kv, int upscale,
+                                void *ctx, fw_progress_cb progress_cb,
+                                fw_frame_cb frame_cb, volatile int *cancel_flag,
+                                char *err_buf, size_t err_len);
 
 int fw_engine_diagnostics(void *handle, int long_mode,
                           uint32_t width, uint32_t height, uint32_t frames,
