@@ -9,7 +9,16 @@ with no credentials). The Swift side downloads the weights, parses the
 gallery embedding file, calls this library on a background queue, receives
 packed RGB8 frames, and encodes the MP4. Nothing here does networking.
 
-Defaults: **480×272×33 frames, 3 DMD steps, TAEHV decode**, dense attention.
+All fastwan.dev on-device modes: **clip** (3-step DMD, f4/i8/f16,
+832×480 / 480×832 / 640×352 / 480×272, 81/49/33/17f, attention
+auto/dense/vsa), **long causal Self-Forcing** (sf4/si8/sf16,
+320×192 / 480×272 / 640×352, 165/321/477/969f = 9 + 12k, KV cache,
+Stop keeps the partial video), and **Real-ESRGAN upscale ×2/×4**
+(realesr-animevideov3, streamed one frame at a time). Advanced flags:
+f16 kernels off/on/attn-only, half-KV. Exclusions: local-engine/server
+modes, decode-only latents, self-test/bench diagnostics, Save PNG/WebM,
+MemRoPE/History-Forcing (no manifest variant), negative/CFG/i2v,
+re-prompt/extend — none exist in this engine/manifest.
 
 ## Route chosen: native wgpu (wgpu → Metal on iOS), no upstream patch
 
@@ -50,35 +59,60 @@ iOS, that finding, not a guess, is what would justify an upstream patch.
 
 ```c
 void *fw_engine_create(const char *dit_path, const char *tae_path,
-                       char *err_buf, size_t err_len);
-int fw_engine_generate(void *handle, const uint16_t *embeds_f16,
-                       size_t embeds_len, uint32_t seq_len, uint64_t seed,
-                       uint32_t width, uint32_t height, uint32_t frames,
-                       uint32_t steps, void *ctx,
-                       fw_progress_cb progress_cb, fw_frame_cb frame_cb,
-                       volatile int *cancel_flag,
-                       char *err_buf, size_t err_len);
+                       char *err_buf, size_t err_len);   // legacy wrapper
+void *fw_engine_create2(const char *dit_path, const char *tae_path,
+                        const char *upscaler_path, /* NULL = none */
+                        int f16_mode, /* 0 off, 1 on, 2 attn-only */
+                        char *err_buf, size_t err_len);
+int fw_engine_generate(handle, embeds, len, seq, seed, w, h, frames, steps,
+                       ctx, progress, frame, cancel, err, err_len);
+                       // legacy clip wrapper: dense, no upscale
+int fw_engine_generate2(handle, embeds, len, seq, seed, w, h, frames,
+                        attention, /* 0 auto, 1 dense, 2 vsa (0.8) */
+                        upscale,   /* 0, 2, 4 */
+                        ctx, progress, frame, cancel, err, err_len);
+int fw_engine_generate_long(handle, embeds, len, seq, seed, w, h, frames,
+                            cache_frames, sink_frames, half_kv, upscale,
+                            ctx, progress, frame, cancel, err, err_len);
 void fw_engine_destroy(void *handle);
 ```
 
-- `fw_engine_create` memory-maps both safetensors files
+- `fw_engine_create{,2}` memory-maps the safetensors files
   (`SafetensorsDir::open`), uploads weights to the GPU, and drops the maps;
-  afterwards only device weights are resident. The f4 DiT file's stored
-  `.weight.q4` tensors load as Q4 exactly as stored (the loader's stored
-  format overrides the requested `WeightQuant::Native`); non-block linears
+  afterwards only device weights are resident. Stored-quantized DiT
+  tensors (`.weight.q4` / int8) load exactly as stored (the loader's
+  stored format overrides the requested `WeightQuant::Native`); the rest
   load f16-packed. A DiT whose shapes are not FastWan 1.3B is rejected.
+  The upscaler loads only when a path is passed; requesting upscale
+  without it is an error.
 - Return codes: `0` ok, `1` cancelled, `2` invalid argument, `3` engine
   error. Failures also write a NUL-terminated UTF-8 message to `err_buf`.
-- `width`/`height`/`frames`/`steps` = 0 → 480/272/33/3. Width/height must
-  be multiples of 16, frames `4n+1`, steps must be 0 or 3 (fixed DMD ladder
-  `[1000, 757, 522]`; other counts are rejected, not approximated).
+- Clip: width/height multiples of 16, frames `4n+1`, 3 DMD steps fixed
+  (ladder `[1000, 757, 522]`; the legacy entry point takes steps 0/3).
+  Attention auto = VSA sparsity 0.8 only at ≥81 frames on a VSA
+  checkpoint, dense otherwise (the engine's own rule).
+- Long: width/height multiples of 16, frames `9 + 12k` within 9..969
+  (blocks of 3 latent frames decode to 9 pixel frames first, then
+  12/block, totalling exactly `frames`), `cache_frames` 0 = default 12,
+  cache must hold sink + one block, `half_kv` stores the cache 16-bit
+  where supported. Mirrors fastwan-web `run_long` synchronously,
+  including its binding pre-checks (one-block plan + one cache layer).
+- Upscale: decoded RGB frames run through Real-ESRGAN **one frame at a
+  time** (the web engine's mobile batch; native MP4 streaming bounds
+  memory by one frame, so ×4 is offered with a UI memory warning rather
+  than the web's ×2 phone cap). ×2 is the ×4 net + 2×2 box filter.
+  A one-frame binding pre-check refuses un-bindable sizes up front.
 - Frames arrive via `frame_cb` one at a time, packed RGB8 row-major
-  (`width*height*3` bytes, index `0..frames-1`); the pointer is valid only
-  during the callback. Progress phases: `"prepare"`, `"denoise"` (per
-  completed step), `"decode"`, `"done"`, monotonic in `[0, 1]`.
-- Cancellation: set `*cancel_flag` non-zero from any thread; generation
-  stops at the next step/chunk boundary and returns `1`. All calls block;
-  use a background queue, one handle per concurrent generation.
+  (dims include any upscale, index `0..frames-1`); the pointer is valid
+  only during the callback. Progress phases: `"prepare"`, `"denoise"`,
+  `"decode"` (clip), `"block"` (long, per block), `"done"`, monotonic
+  in `[0, 1]`.
+- Cancellation: set `*cancel_flag` non-zero from any thread. Clip stops
+  at the next step/chunk boundary and returns `1` (caller discards).
+  Long checks only between blocks: the current block finishes, its
+  frames are delivered, then `1` is returned with the partial video in
+  the caller's hands (caller keeps it). All calls block; use a
+  background queue, one handle per concurrent generation.
 
 ## Prompt embedding shape (exact)
 
@@ -103,14 +137,13 @@ Confirmed from `fastwan-web`'s `read_embeds` + `WanConfig::fastwan_1_3b`
 |---|---|---|
 | `WgpuOptions.submit_every` | 8 dispatches | No single command buffer runs long enough to trip the iOS GPU watchdog. |
 | FFN chunk | `min(plan.ffn_chunk, 1024)` tokens | FFN hidden state 1024×8960 f32 ≈ 35 MiB instead of the full-token buffer. |
-| TAEHV chunk | 1 latent frame | Halves decoder peak vs 2; chunking does not change frames (MemBlock state carries across). |
-| Buffer pool | `trim_pool()` after each run | Frees recycled activation buffers between clips. |
-| Binding check | `plan().largest_binding` vs device `max_binding()` | Refuses un-bindable sizes before denoising, with the limits in the error. |
-| f16 math kernels | off (web default) | Weights are still f16/Q4; only the optional `shader-f16` math path is off until measured on device. |
-| Attention | dense, explicitly | VSA is opt-in upstream and duplicates subjects at this size. |
-
-`half_kv` from the web mobile mode only affects the long-video causal
-path, which this ABI does not expose.
+| TAEHV chunk | 1 latent frame (clip); 1 block = 3 latent frames (long, from device latent) | Halves clip decoder peak vs 2; chunking does not change frames (MemBlock state carries across). |
+| Buffer pool | `trim_pool()` after each run | Frees recycled activation buffers between runs. |
+| Binding check | `plan().largest_binding` (+ cache layer / upscale frame) vs device `max_binding()` | Refuses un-bindable sizes before denoising, with the limits in the error. |
+| f16 math kernels | off by default; on / attn-only selectable | Weights are still f16/quantized; only the optional `shader-f16` math path is off until measured on device. |
+| Attention (clip) | auto by default; dense / vsa selectable | Auto = VSA 0.8 only ≥81f on a VSA checkpoint. Legacy entry point stays dense. |
+| Half-KV (long) | caller option, UI default on | 16-bit K/V cache halves cache memory where the backend supports it. |
+| Upscale batch | 1 frame | Web mobile batch; bounds upscale memory by one frame at any length. |
 
 ## Building the staticlib for iOS
 
@@ -153,43 +186,41 @@ Notes:
 
 ## Verification status
 
-**Not yet compiled.** This crate was authored on a Linux VM with no Xcode,
-and the cloned fastwan-rs tree tripped the environment's execution-risk
-check, so building/testing the upstream code here was blocked pending the
-user's explicit go-ahead. The API usage above was verified by reading the
-pinned source (signatures for `Wgpu::with_options`, `WanDit::load_with`,
-`TaeHv::load`/`launch_chunk`/`Chunk::dims`, `DmdSchedule::step_args`,
-`plan`, `SafetensorsDir::open`/`wan_config`, `Backend` ops). Unit tests for
-the pure logic (embedding shape validation, zero-padding, geometry rules,
-error-buffer truncation) are in `src/lib.rs` but have not been run.
+Verified on the authoring Linux VM (no Xcode): `cargo test` (pure-logic
+unit tests: embedding shape, zero-padding, clip/long geometry, cache
+shape, f16/attention/upscale selectors, error-buffer truncation),
+`cargo check` (host), and `cargo check --target aarch64-apple-ios`
+(check-only; linking needs the Apple SDK). See the commit message /
+task report for the exact numbers from the run that landed this.
 
-Gate before trusting this on device, in order:
+Gate before trusting this on device:
 
 ```bash
 cd modules/fastwan-engine/rust
-cargo test                                   # pure-logic unit tests (host)
-cargo check                                  # host
-cargo check --target aarch64-apple-ios       # iOS compile gate (check-only;
-                                             # linking needs the Apple SDK)
+cargo test
+cargo check --target aarch64-apple-ios
 cargo build --release --target aarch64-apple-ios   # on a Mac / EAS worker
 ```
 
-Then: link into the Expo module, load the real f4 + TAEHV weights on a
-phone, generate 480×272×33 from a gallery embedding, and compare against
-the web engine's output for the same seed/embedding. **On-device
-generation is not claimed working until that phone check passes.**
+Then: link into the Expo module, load real weights on a phone, generate
+clip + long from a gallery embedding (with and without ×2/×4 upscale,
+and a stopped long run), and compare against the web engine's output
+for the same seed/embedding. **On-device generation is not claimed
+working until that phone check passes.**
 
 ## Known gaps
 
-- No long-video/causal mode, no upscaler, no VAE decoder, no LoRA — clip
-  generation only, matching the app's current need.
-- Step count is fixed at 3 by the DMD schedule; the ABI rejects others.
-- f16 math kernels off; enabling them (`WgpuOptions.f16`) is a one-line
-  change to measure on device, not a default to flip blind.
-- Cancellation granularity is one DMD step / one TAEHV chunk; a step at
-  480×272×33 is the longest uninterruptible unit.
-- Peak memory on device (weights ≈ 0.9 GB f4 DiT + activations) is
-  unmeasured; the mobile settings above are the web engine's proven phone
-  settings, but native iOS jetsam limits are the real test.
+- No VAE decoder, no LoRA, no MemRoPE/History-Forcing, no
+  negative/CFG/i2v, no re-prompt/extend — see the exclusions at the top.
+- Clip step count is fixed at 3 by the DMD schedule; long is 4
+  forwards/block. The ABI rejects other counts.
+- f16 kernels default off; on/attn-only are exposed to measure on
+  device, not defaults to flip blind.
+- Cancellation granularity is one DMD step / TAEHV chunk (clip) or one
+  causal block (long — by design, so Stop keeps whole blocks).
+- Peak memory on device is unmeasured, especially i8/f16/si8/sf16
+  variants (not phone-flagged), 832×480, and ×4 upscale; the mobile
+  settings above are the web engine's proven phone settings, but native
+  iOS jetsam limits are the real test.
 - One engine handle is not thread-safe for concurrent generation; the
-  Swift side should serialize on one queue.
+  Swift side serializes on one queue.

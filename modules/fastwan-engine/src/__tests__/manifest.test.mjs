@@ -7,12 +7,16 @@ import test from 'node:test';
 import {
   EXPECTED_DIT_BYTES,
   EXPECTED_TAE_BYTES,
+  EXPECTED_UPSCALER_BYTES,
   base64DecodedLength,
+  isValidLongFrames,
   parseGallery,
   parseManifest,
   resolveSeqLen,
   validateGenerateOptions,
+  variantMode,
   weightsStatus,
+  weightsStatusForVariant,
 } from '../manifest.ts';
 
 // Shape verified live 2026-12-14 from https://weights.fastwan.dev/v1/manifest.json
@@ -21,9 +25,14 @@ const manifestFixture = {
   name: 'FastWan2.1-T2V-1.3B',
   variants: {
     f4: { file: 'fastwan-1.3b-f4.safetensors', bytes: 877080928, label: '4-bit', mobile: true },
+    i8: { file: 'fastwan-1.3b-i8.safetensors', bytes: 1562717184, label: 'int8 (half the download)' },
     f16: { file: 'fastwan-1.3b-f16.safetensors', bytes: 2979733280, label: 'f16' },
+    sf4: { file: 'self-forcing-1.3b-f4.safetensors', bytes: 837162584, label: 'Long video (Self-Forcing) · 4-bit', name: 'Self-Forcing Wan2.1-T2V-1.3B', causal: true, mobile: true },
+    si8: { file: 'self-forcing-1.3b-i8.safetensors', bytes: 1489624408, label: 'Long video (Self-Forcing) · int8', name: 'Self-Forcing Wan2.1-T2V-1.3B', causal: true },
+    sf16: { file: 'self-forcing-1.3b-f16.safetensors', bytes: 2838076944, label: 'Long video (Self-Forcing) · f16', name: 'Self-Forcing Wan2.1-T2V-1.3B', causal: true },
   },
   tae: { file: 'taew2_1.safetensors', bytes: 22642902 },
+  upscaler: { file: 'realesr-animevideov3.safetensors', bytes: 2490032, scale: 4 },
   gallery: 'gallery/gallery.json',
 };
 
@@ -113,4 +122,80 @@ test('validateGenerateOptions', () => {
   // base64 embeds: 4096 f16 values = 8192 bytes -> seqLen 1
   const embedsBase64 = Buffer.alloc(8192).toString('base64');
   assert.equal(validateGenerateOptions({ ...base, embedsBase64 }).seqLen, 1);
+});
+
+test('parseManifest parses all variants + upscaler, tolerating extra keys', () => {
+  const manifest = parseManifest(manifestFixture);
+  assert.deepEqual(Object.keys(manifest.variants).sort(), ['f16', 'f4', 'i8', 'sf16', 'sf4', 'si8']);
+  assert.equal(manifest.variants.f4.mobile, true);
+  assert.equal(manifest.variants.f4.causal, false);
+  assert.equal(manifest.variants.i8.mobile, false);
+  assert.equal(manifest.variants.sf4.causal, true);
+  assert.equal(manifest.variants.sf4.mobile, true);
+  assert.equal(manifest.variants.si8.causal, true);
+  assert.equal(manifest.variants.sf16.bytes, 2838076944);
+  assert.equal(manifest.upscaler.file, 'realesr-animevideov3.safetensors');
+  assert.equal(manifest.upscaler.bytes, EXPECTED_UPSCALER_BYTES);
+  assert.equal(manifest.upscaler.scale, 4);
+  assert.equal(variantMode('f4'), 'clip');
+  assert.equal(variantMode('sf16'), 'long');
+  // Upscaler is optional in the manifest shape.
+  const { upscaler, ...withoutUpscaler } = manifestFixture;
+  assert.equal(parseManifest(withoutUpscaler).upscaler, undefined);
+});
+
+test('weightsStatusForVariant with and without upscaler', () => {
+  const dit = 837162584; // sf4
+  assert.equal(weightsStatusForVariant(dit, EXPECTED_TAE_BYTES, 0, dit), 'ready');
+  assert.equal(
+    weightsStatusForVariant(dit, EXPECTED_TAE_BYTES, 0, dit, EXPECTED_TAE_BYTES, EXPECTED_UPSCALER_BYTES, true),
+    'partial'
+  );
+  assert.equal(
+    weightsStatusForVariant(dit, EXPECTED_TAE_BYTES, EXPECTED_UPSCALER_BYTES, dit, EXPECTED_TAE_BYTES, EXPECTED_UPSCALER_BYTES, true),
+    'ready'
+  );
+  assert.equal(weightsStatusForVariant(0, 0, 0, dit), 'missing');
+});
+
+test('validateGenerateOptions long mode, upscale, variant/mode match', () => {
+  const long = { galleryId: 'x', seed: 1, width: 480, height: 272, frames: 165, steps: 4 };
+  // Mode/variant default to clip/f4 unless requested; long is explicit here
+  // (165f/4 steps without a mode is rejected as a clip):
+  assert.throws(() => validateGenerateOptions(long), /steps must be 3/);
+  assert.equal(validateGenerateOptions({ ...long, mode: 'long' }).variant, 'sf4');
+  assert.equal(validateGenerateOptions({ ...long, variant: 'si8' }).mode, 'long');
+  assert.equal(validateGenerateOptions({ ...long, mode: 'long', upscale: 2 }).upscale, 2);
+  for (const frames of [165, 321, 477, 969, 9, 21]) {
+    assert.equal(isValidLongFrames(frames), true, `${frames}`);
+    assert.equal(validateGenerateOptions({ ...long, mode: 'long', frames }).frames, frames);
+  }
+  for (const frames of [17, 49, 164, 166, 981]) {
+    assert.equal(isValidLongFrames(frames), false, `${frames}`);
+    assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', frames }), /9 \+ 12k/);
+  }
+  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', steps: 3 }), /steps must be 4/);
+  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', upscale: 3 }), /upscale must be 0, 2, or 4/);
+  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', variant: 'f4' }), /cannot run in long mode/);
+  assert.throws(
+    () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, variant: 'sf4' }),
+    /steps must be 4/ // variant sf4 implies long, so clip steps are rejected
+  );
+  assert.throws(
+    () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, mode: 'clip', variant: 'sf4' }),
+    /cannot run in clip mode/
+  );
+  assert.throws(() => validateGenerateOptions({ ...long, mode: 'long', attention: 'vsa' }), /clip mode only/);
+  assert.throws(
+    () => validateGenerateOptions({ galleryId: 'x', seed: 1, width: 480, height: 272, frames: 33, steps: 3, halfKv: true }),
+    /long mode only/
+  );
+  const clip = validateGenerateOptions({
+    galleryId: 'x', seed: 1, width: 832, height: 480, frames: 81, steps: 3,
+    variant: 'i8', upscale: 4, attention: 'vsa', f16Mode: 'attn-only',
+  });
+  assert.deepEqual(
+    { mode: clip.mode, variant: clip.variant, upscale: clip.upscale, attention: clip.attention, f16Mode: clip.f16Mode },
+    { mode: 'clip', variant: 'i8', upscale: 4, attention: 'vsa', f16Mode: 'attn-only' }
+  );
 });

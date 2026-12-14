@@ -31,6 +31,17 @@ extern "C" {
 #define FW_DEFAULT_FRAMES 33
 #define FW_DEFAULT_STEPS 3
 
+#define FW_F16_OFF 0
+#define FW_F16_ON 1
+#define FW_F16_ATTN_ONLY 2
+
+#define FW_ATTENTION_AUTO 0
+#define FW_ATTENTION_DENSE 1
+#define FW_ATTENTION_VSA 2
+
+#define FW_LONG_MIN_FRAMES 9
+#define FW_LONG_MAX_FRAMES 969
+
 typedef void (*fw_progress_cb)(void *ctx, float progress, const char *phase);
 typedef void (*fw_frame_cb)(void *ctx, const uint8_t *rgb, uint32_t width,
                             uint32_t height, uint32_t frame_index);
@@ -38,12 +49,33 @@ typedef void (*fw_frame_cb)(void *ctx, const uint8_t *rgb, uint32_t width,
 void *fw_engine_create(const char *dit_path, const char *tae_path,
                        char *err_buf, size_t err_len);
 
+void *fw_engine_create2(const char *dit_path, const char *tae_path,
+                        const char *upscaler_path, int f16_mode,
+                        char *err_buf, size_t err_len);
+
 int fw_engine_generate(void *handle, const uint16_t *embeds_f16,
                        size_t embeds_len, uint32_t seq_len, uint64_t seed,
                        uint32_t width, uint32_t height, uint32_t frames,
                        uint32_t steps, void *ctx, fw_progress_cb progress_cb,
                        fw_frame_cb frame_cb, volatile int *cancel_flag,
                        char *err_buf, size_t err_len);
+
+int fw_engine_generate2(void *handle, const uint16_t *embeds_f16,
+                        size_t embeds_len, uint32_t seq_len, uint64_t seed,
+                        uint32_t width, uint32_t height, uint32_t frames,
+                        int attention, int upscale, void *ctx,
+                        fw_progress_cb progress_cb, fw_frame_cb frame_cb,
+                        volatile int *cancel_flag, char *err_buf,
+                        size_t err_len);
+
+int fw_engine_generate_long(void *handle, const uint16_t *embeds_f16,
+                            size_t embeds_len, uint32_t seq_len,
+                            uint64_t seed, uint32_t width, uint32_t height,
+                            uint32_t frames, uint32_t cache_frames,
+                            uint32_t sink_frames, int half_kv, int upscale,
+                            void *ctx, fw_progress_cb progress_cb,
+                            fw_frame_cb frame_cb, volatile int *cancel_flag,
+                            char *err_buf, size_t err_len);
 
 void fw_engine_destroy(void *handle);
 

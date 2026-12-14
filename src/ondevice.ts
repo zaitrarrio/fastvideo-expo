@@ -28,17 +28,133 @@
 
 export const EXPECTED_DIT_BYTES = 877_080_928; // FastWan f4 DiT
 export const EXPECTED_TAE_BYTES = 22_642_902; // TAEHV decoder
+export const EXPECTED_UPSCALER_BYTES = 2_490_032; // Real-ESRGAN realesr-animevideov3
 export const EXPECTED_TOTAL_BYTES = EXPECTED_DIT_BYTES + EXPECTED_TAE_BYTES;
 export const EMBED_DIM = 4096;
 export const ON_DEVICE_DEFAULTS = { width: 480, height: 272, frames: 33, steps: 3 };
+export const ON_DEVICE_LONG_DEFAULTS = { width: 480, height: 272, frames: 165, steps: 4 };
+
+// ---------- on-device modes (mirroring fastwan.dev) ----------
+
+export type OnDeviceMode = 'clip' | 'long';
+export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16';
+export type AttentionMode = 'auto' | 'dense' | 'vsa';
+export type F16Mode = 'off' | 'on' | 'attn-only';
+
+export interface VariantInfo {
+  key: VariantKey;
+  label: string;
+  bytes: number; // DiT file size from the live manifest (2026-12-14)
+  causal: boolean;
+  mobile: boolean; // manifest mobile:true (only f4 + sf4)
+}
+export const CLIP_VARIANTS: VariantInfo[] = [
+  { key: 'f4', label: 'f4 · 4-bit', bytes: 877_080_928, causal: false, mobile: true },
+  { key: 'i8', label: 'i8 · int8', bytes: 1_562_717_184, causal: false, mobile: false },
+  { key: 'f16', label: 'f16', bytes: 2_979_733_280, causal: false, mobile: false },
+];
+export const LONG_VARIANTS: VariantInfo[] = [
+  { key: 'sf4', label: 'sf4 · 4-bit', bytes: 837_162_584, causal: true, mobile: true },
+  { key: 'si8', label: 'si8 · int8', bytes: 1_489_624_408, causal: true, mobile: false },
+  { key: 'sf16', label: 'sf16 · f16', bytes: 2_838_076_944, causal: true, mobile: false },
+];
+export const ALL_VARIANTS: VariantInfo[] = [...CLIP_VARIANTS, ...LONG_VARIANTS];
+export function variantInfo(key: string): VariantInfo | undefined {
+  return ALL_VARIANTS.find((v) => v.key === key);
+}
+export function variantsForMode(mode: OnDeviceMode): VariantInfo[] {
+  return mode === 'long' ? LONG_VARIANTS : CLIP_VARIANTS;
+}
+export function defaultVariantForMode(mode: OnDeviceMode): VariantKey {
+  return mode === 'long' ? 'sf4' : 'f4';
+}
+
+export interface SizeOption { width: number; height: number; label: string }
+export const CLIP_SIZES: SizeOption[] = [
+  { width: 832, height: 480, label: '832×480' },
+  { width: 480, height: 832, label: '480×832' },
+  { width: 640, height: 352, label: '640×352' },
+  { width: 480, height: 272, label: '480×272' },
+];
+export const LONG_SIZES: SizeOption[] = [
+  { width: 320, height: 192, label: '320×192' },
+  { width: 480, height: 272, label: '480×272' },
+  { width: 640, height: 352, label: '640×352' },
+];
+export function sizesForMode(mode: OnDeviceMode): SizeOption[] {
+  return mode === 'long' ? LONG_SIZES : CLIP_SIZES;
+}
+/** Clip lengths (frames, 4n+1); 81f = 5 s at 16 fps. */
+export const CLIP_LENGTHS = [81, 49, 33, 17];
+/** Long lengths (frames, 9 + 12k); 165f ≈ 10 s at 16 fps. */
+export const LONG_LENGTHS = [165, 321, 477, 969];
+export function lengthsForMode(mode: OnDeviceMode): number[] {
+  return mode === 'long' ? LONG_LENGTHS : CLIP_LENGTHS;
+}
+export const UPSCALE_OPTIONS = [0, 2, 4] as const;
+export type UpscaleOption = (typeof UPSCALE_OPTIONS)[number];
+
+export interface OnDeviceSelection {
+  mode: OnDeviceMode;
+  variant: VariantKey;
+  width: number;
+  height: number;
+  frames: number;
+  upscale: number;
+}
+export function outputDims(sel: { width: number; height: number; upscale: number }): { width: number; height: number } {
+  const scale = sel.upscale > 0 ? sel.upscale : 1;
+  return { width: sel.width * scale, height: sel.height * scale };
+}
+/** Mobile K/V cache size in latent frames (sink is always 3). */
+export function longCacheFrames(width: number, height: number): number {
+  return width * height <= 320 * 192 ? 12 : 9;
+}
+/** Honest warnings for selections fastwan.dev does not flag for phones. */
+export function onDeviceWarnings(sel: OnDeviceSelection): string[] {
+  const warnings: string[] = [];
+  const info = variantInfo(sel.variant);
+  if (info && !info.mobile) {
+    warnings.push(
+      `${info.key} (${formatBytes(info.bytes)}) is not phone-flagged in the weights manifest — ` +
+      'only f4/sf4 are. It may be slow or run out of memory on this phone.');
+  }
+  if (sel.mode === 'clip' && sel.width * sel.height >= 832 * 480) {
+    warnings.push('832×480 is the largest clip size — expect high memory use and slow generation on a phone.');
+  }
+  if (sel.upscale === 4) {
+    const out = outputDims(sel);
+    warnings.push(
+      `×4 upscale writes ${out.width}×${out.height} frames (the web version caps phones at ×2 for ` +
+      'playback-window memory; here frames stream to MP4 one at a time, but ×4 still costs ' +
+      'the most memory and time).');
+  } else if (sel.upscale === 2 && sel.width * sel.height >= 832 * 480) {
+    const out = outputDims(sel);
+    warnings.push(`×2 upscale at this size writes ${out.width}×${out.height} frames — high memory use.`);
+  }
+  if (sel.mode === 'long' && sel.frames >= 969) {
+    warnings.push('969 frames is ~60 s at 16 fps — a long generation; Stop keeps the partial video.');
+  }
+  return warnings;
+}
+/** History/result label, e.g. "on-device long sf4 · 480×272 · 165f · ×2". */
+export function historyVariantLabel(sel: OnDeviceSelection & { stopped?: boolean }): string {
+  const base = `on-device ${sel.mode} ${sel.variant} · ${sel.width}×${sel.height} · ${sel.frames}f` +
+    (sel.upscale > 0 ? ` · ×${sel.upscale}` : '');
+  return sel.stopped ? `${base} · stopped (partial)` : base;
+}
 
 export type WeightsStatus = 'missing' | 'partial' | 'ready';
 export interface WeightsState {
   status: WeightsStatus;
+  variant?: string;
   ditBytes: number;
   taeBytes: number;
+  upscalerBytes?: number;
   expectedDitBytes: number;
   expectedTaeBytes: number;
+  expectedUpscalerBytes?: number;
+  includeUpscaler?: boolean;
 }
 export interface GalleryItem { id: string; prompt: string }
 export interface BridgeProgress {
@@ -56,13 +172,27 @@ export interface GenerateOpts {
   height: number;
   frames: number;
   steps: number;
+  variant?: VariantKey;
+  mode?: OnDeviceMode;
+  upscale?: number;
+  attention?: AttentionMode;
+  f16Mode?: F16Mode;
+  halfKv?: boolean;
+}
+export interface GenerateResult {
+  videoUri: string;
+  framesWritten?: number;
+  stopped?: boolean;
 }
 export interface NativeBridge {
   isNativeAvailable(): boolean;
-  getWeightsState(): Promise<WeightsState>;
-  prepareWeights(onProgress?: (p: BridgeProgress) => void): Promise<void>;
+  getWeightsState(variant?: VariantKey, includeUpscaler?: boolean): Promise<WeightsState>;
+  prepareWeights(
+    optionsOrOnProgress?: { variant?: VariantKey; includeUpscaler?: boolean } | ((p: BridgeProgress) => void),
+    onProgress?: (p: BridgeProgress) => void,
+  ): Promise<void>;
   listGallery(): Promise<GalleryItem[]>;
-  generateOnDevice(opts: GenerateOpts, onProgress?: (p: BridgeProgress) => void): Promise<{ videoUri: string }>;
+  generateOnDevice(opts: GenerateOpts, onProgress?: (p: BridgeProgress) => void): Promise<GenerateResult>;
   cancelGenerate(): Promise<void>;
 }
 
@@ -119,7 +249,13 @@ export interface WeightsUi {
   canGenerate: boolean;
 }
 
-export function weightsUiState(available: boolean, state: WeightsState | null): WeightsUi {
+export function weightsUiState(
+  available: boolean,
+  state: WeightsState | null,
+  variant: VariantKey = 'f4',
+): WeightsUi {
+  const info = variantInfo(variant);
+  const variantLabel = info ? `${info.key} DiT` : `${variant} DiT`;
   if (!available) {
     return {
       kind: 'unavailable', fraction: 0, canDownload: false, canGenerate: false,
@@ -133,14 +269,19 @@ export function weightsUiState(available: boolean, state: WeightsState | null): 
       label: 'Checking weights…', detail: 'Reading on-device weights state.',
     };
   }
-  const expected = (state.expectedDitBytes || EXPECTED_DIT_BYTES) + (state.expectedTaeBytes || EXPECTED_TAE_BYTES);
-  const have = Math.max(0, state.ditBytes || 0) + Math.max(0, state.taeBytes || 0);
+  const includeUpscaler = state.includeUpscaler === true;
+  const expected = (state.expectedDitBytes || info?.bytes || EXPECTED_DIT_BYTES)
+    + (state.expectedTaeBytes || EXPECTED_TAE_BYTES)
+    + (includeUpscaler ? (state.expectedUpscalerBytes || EXPECTED_UPSCALER_BYTES) : 0);
+  const have = Math.max(0, state.ditBytes || 0) + Math.max(0, state.taeBytes || 0)
+    + (includeUpscaler ? Math.max(0, state.upscalerBytes || 0) : 0);
   const fraction = expected > 0 ? Math.min(1, have / expected) : 0;
+  const upscalerNote = includeUpscaler ? ' + Real-ESRGAN upscaler' : '';
   if (state.status === 'ready') {
     return {
       kind: 'ready', fraction: 1, canDownload: false, canGenerate: true,
       label: 'Weights ready',
-      detail: `FastWan f4 DiT (${formatBytes(state.ditBytes)}) + TAEHV (${formatBytes(state.taeBytes)}) on device. Generation runs fully offline for gallery prompts.`,
+      detail: `${variantLabel} (${formatBytes(state.ditBytes)}) + TAEHV (${formatBytes(state.taeBytes)})${upscalerNote} on device. Generation runs fully offline for gallery prompts.`,
     };
   }
   if (state.status === 'partial') {
@@ -153,7 +294,7 @@ export function weightsUiState(available: boolean, state: WeightsState | null): 
   return {
     kind: 'missing', fraction, canDownload: true, canGenerate: false,
     label: 'Weights not downloaded',
-    detail: `Download FastWan f4 DiT + TAEHV (~${formatBytes(expected)} total) from weights.fastwan.dev. One-time; gallery prompts then work offline.`,
+    detail: `Download ${variantLabel} + TAEHV${upscalerNote} (~${formatBytes(expected)} total) from weights.fastwan.dev. One-time per variant; gallery prompts then work offline.`,
   };
 }
 
@@ -168,6 +309,10 @@ export interface GateInput {
   customPrompt?: string;
   encoderEndpoint?: string;
   busy?: boolean;
+  /** Selected variant/mode/upscale; weights must describe this variant. */
+  variant?: VariantKey;
+  mode?: OnDeviceMode;
+  upscale?: number;
 }
 export interface Gate { ok: boolean; reason?: string }
 
@@ -176,8 +321,26 @@ export function generateGate(input: GateInput): Gate {
   if (!input.available) {
     return { ok: false, reason: 'On-device FastWan needs a development build (native module absent — e.g. Expo Go). Switch to Remote (Studio) or install a dev build.' };
   }
+  if (input.variant && input.mode) {
+    const info = variantInfo(input.variant);
+    if (!info) return { ok: false, reason: `Unknown on-device variant '${input.variant}'.` };
+    if ((info.causal ? 'long' : 'clip') !== input.mode) {
+      return { ok: false, reason: `Variant ${input.variant} is a ${info.causal ? 'long' : 'clip'} checkpoint and cannot run in ${input.mode} mode.` };
+    }
+  }
+  if (input.upscale !== undefined && ![0, 2, 4].includes(input.upscale)) {
+    return { ok: false, reason: `Upscale must be off, ×2, or ×4, got ${input.upscale}.` };
+  }
   if (!input.weights || input.weights.status !== 'ready') {
-    return { ok: false, reason: 'Download the on-device weights first (~900 MB, one-time).' };
+    const variantNote = input.variant ? ` for variant ${input.variant}` : '';
+    const upscaleNote = input.upscale && input.upscale > 0 ? ' (including the upscaler)' : '';
+    return { ok: false, reason: `Download the on-device weights${variantNote}${upscaleNote} first (one-time per variant).` };
+  }
+  if (input.variant && input.weights.variant && input.weights.variant !== input.variant) {
+    return { ok: false, reason: `Weights state is for variant ${input.weights.variant}, not ${input.variant} — download ${input.variant} first.` };
+  }
+  if (input.upscale && input.upscale > 0 && input.weights.includeUpscaler !== true) {
+    return { ok: false, reason: 'Upscaling needs the Real-ESRGAN weights — download weights with the upscaler included first.' };
   }
   if (input.promptSource === 'gallery') {
     if (!input.galleryId) return { ok: false, reason: 'Pick a gallery prompt — its text embedding is precomputed and bundled.' };
@@ -344,7 +507,7 @@ export async function runOnDeviceGenerate(
   gate: GateInput,
   opts: GenerateOpts,
   onProgress?: (p: BridgeProgress) => void,
-): Promise<{ videoUri: string }> {
+): Promise<GenerateResult> {
   const g = generateGate(gate);
   if (!g.ok) throw new Error(g.reason);
   if (!bridge) throw new Error('On-device engine unavailable (native module absent).');

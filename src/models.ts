@@ -27,8 +27,8 @@ export const MODELS: ModelCard[] = [
   {
     id: 'fastwan', engine: 'fastwan',
     name: 'FastWan',
-    tagline: 'Wan2.1-T2V-1.3B, distilled. Runs ON DEVICE by default (f4 DiT + TAEHV, ~900 MB one-time download; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
-    ditSize: 'DiT Q4 0.88 GB (peak VRAM 1.5–1.9 GB)',
+    tagline: 'Wan2.1-T2V-1.3B, distilled, 3-step DMD clip. Runs ON DEVICE by default (f4/i8/f16 DiT + TAEHV, optional Real-ESRGAN ×2/×4 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
+    ditSize: 'DiT f4 0.88 GB · i8 1.56 GB · f16 2.98 GB (encoder excluded)',
     runtime: 'On device (default) · Remote GPU option',
     variants: [
       { id: 'fastwan-1.3b', label: 'FastWan 1.3B · 3 steps', note: 'live catalog model; tiny size default' },
@@ -44,9 +44,9 @@ export const MODELS: ModelCard[] = [
   {
     id: 'sfwan', engine: 'fastwan',
     name: 'SFwan',
-    tagline: 'Self-Forcing Wan2.1-T2V-1.3B, causal streaming distill (gdhe17/Self-Forcing): 3 latent frames/block, 4 forwards/block, KV-cached, re-promptable mid-stream. No audio. Runs today via fastwan-rs causal mode (GPU-verified coherent Dec 3, 2026, 9/9 causal configs); upstream 17 FPS, sub-second latency on H100. Remote GPU for v1, on-device candidate.',
-    ditSize: 'DiT ~2.6 GB bf16 (published generator 5.7 GB fp32) · Q4 ~0.9 GB (estimate)',
-    runtime: 'Remote GPU · on-device candidate',
+    tagline: 'Self-Forcing Wan2.1-T2V-1.3B, causal long-video distill (gdhe17/Self-Forcing): 3 latent frames/block, 4 forwards/block, KV-cached, 165–969 frames, Stop keeps the partial video (no re-prompt/extend). No audio. Runs ON DEVICE by default (sf4/si8/sf16 DiT + TAEHV, optional Real-ESRGAN ×2/×4 upscale; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
+    ditSize: 'DiT sf4 0.84 GB · si8 1.49 GB · sf16 2.84 GB (encoder excluded)',
+    runtime: 'On device (default) · Remote GPU option',
     variants: [
       { id: 'self-forcing-1.3b', label: 'Self-Forcing 1.3B', note: 'causal streaming, default', task: 'long' },
       { id: 'history-forcing-1.3b', label: 'History-Forcing 1.3B', note: 'causal, verified checkpoint', task: 'long' },

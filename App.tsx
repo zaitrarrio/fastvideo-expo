@@ -13,16 +13,32 @@ import * as Sharing from 'expo-sharing';
 import { MODELS, ModelCard } from './src/models';
 import { DEFAULT_ENDPOINT, FastVideoClient, Job, runDemoJob } from './src/api';
 import {
-  BridgeProgress, GalleryItem, ON_DEVICE_DEFAULTS, PromptSource, WeightsState,
-  fetchCustomEmbeds, generateGate, loadNativeBridge, nativeAvailable,
-  progressLabel, runOnDeviceGenerate, weightsUiState,
+  AttentionMode, BridgeProgress, F16Mode, GalleryItem, OnDeviceMode, PromptSource,
+  VariantKey, WeightsState, fetchCustomEmbeds, formatBytes, generateGate,
+  historyVariantLabel, lengthsForMode, loadNativeBridge, nativeAvailable,
+  onDeviceWarnings, outputDims, progressLabel, runOnDeviceGenerate,
+  sizesForMode, variantInfo, variantsForMode, weightsUiState,
 } from './src/ondevice';
 
 interface HistoryItem {
   id: string; model: string; variant: string; prompt: string;
   videoUrl: string; demo: boolean; createdAt: number;
   onDevice?: boolean; // generated locally by fastwan-engine; demo is always false then
+  odMode?: OnDeviceMode; odVariant?: VariantKey; odUpscale?: number;
+  odWidth?: number; odHeight?: number; odFrames?: number; stopped?: boolean;
 }
+interface OdSettings {
+  clipVariant: VariantKey; longVariant: VariantKey;
+  upscale: number; attention: AttentionMode; f16Mode: F16Mode; halfKv: boolean;
+  clipWidth: number; clipHeight: number; clipFrames: number;
+  longWidth: number; longHeight: number; longFrames: number;
+}
+const OD_DEFAULTS: OdSettings = {
+  clipVariant: 'f4', longVariant: 'sf4', upscale: 0, attention: 'auto',
+  f16Mode: 'off', halfKv: true,
+  clipWidth: 480, clipHeight: 272, clipFrames: 33,
+  longWidth: 480, longHeight: 272, longFrames: 165,
+};
 const HISTORY_KEY = 'fastvideo.history.v1';
 const SETTINGS_KEY = 'fastvideo.settings.v2'; // v2: live Studio endpoint default, demo off
 
@@ -58,8 +74,10 @@ export default function App() {
   const [apiKey, setApiKey] = useState('');
   const [demoMode, setDemoMode] = useState(false);
   const [health, setHealth] = useState('');
-  // On-device FastWan (default for FastWan; other models stay remote).
+  // On-device FastWan clip + SFwan long (default for both; other models stay remote).
   const [fastwanMode, setFastwanMode] = useState<'on-device' | 'remote'>('on-device');
+  const [sfwanMode, setSfwanMode] = useState<'on-device' | 'remote'>('on-device');
+  const [od, setOd] = useState<OdSettings>(OD_DEFAULTS);
   const [promptSource, setPromptSource] = useState<PromptSource>('gallery');
   const [gallery, setGallery] = useState<GalleryItem[]>([]);
   const [galleryId, setGalleryId] = useState<string | null>(null);
@@ -70,12 +88,25 @@ export default function App() {
   const [downloadProgress, setDownloadProgress] = useState<BridgeProgress | null>(null);
   const bridgeRef = useRef(loadNativeBridge());
   const bridge = bridgeRef.current;
-  const onDevice = model.id === 'fastwan' && fastwanMode === 'on-device';
+  const onDevice = (model.id === 'fastwan' && fastwanMode === 'on-device')
+    || (model.id === 'sfwan' && sfwanMode === 'on-device');
+  const odMode: OnDeviceMode = model.id === 'sfwan' ? 'long' : 'clip';
+  const odVariant: VariantKey = odMode === 'long' ? od.longVariant : od.clipVariant;
+  const odWidth = odMode === 'long' ? od.longWidth : od.clipWidth;
+  const odHeight = odMode === 'long' ? od.longHeight : od.clipHeight;
+  const odFrames = odMode === 'long' ? od.longFrames : od.clipFrames;
+  const odSelection = {
+    mode: odMode, variant: odVariant, width: odWidth, height: odHeight,
+    frames: odFrames, upscale: od.upscale,
+  };
+  const odWarnings = onDeviceWarnings(odSelection);
+  const odOut = outputDims(odSelection);
   const bridgeAvailable = nativeAvailable(bridge);
-  const weightsUi = weightsUiState(bridgeAvailable, weights);
+  const weightsUi = weightsUiState(bridgeAvailable, weights, odVariant);
   const gate = generateGate({
     available: bridgeAvailable, weights, promptSource, galleryId,
     customPrompt, encoderEndpoint,
+    variant: odVariant, mode: odMode, upscale: od.upscale,
   });
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('Idle');
@@ -93,41 +124,61 @@ export default function App() {
         if (h) setHistory(JSON.parse(h));
         const s = await AsyncStorage.getItem(SETTINGS_KEY);
         if (s) { const v = JSON.parse(s); setEndpoint(v.endpoint || DEFAULT_ENDPOINT); setDemoMode(v.demoMode ?? false);
-          setEncoderEndpoint(v.encoderEndpoint || ''); if (v.fastwanMode) setFastwanMode(v.fastwanMode); }
+          setEncoderEndpoint(v.encoderEndpoint || ''); if (v.fastwanMode) setFastwanMode(v.fastwanMode);
+          if (v.sfwanMode) setSfwanMode(v.sfwanMode);
+          if (v.od) setOd({ ...OD_DEFAULTS, ...v.od });
+          if (Number.isInteger(v.seed)) setSeed(v.seed); }
         const k = await SecureStore.getItemAsync('fastvideo.apiKey');
         if (k) setApiKey(k);
       } catch { /* first run */ }
     })();
   }, []);
 
-  const persistSettings = useCallback(async (ep: string, demo: boolean, key: string, enc = encoderEndpoint, mode = fastwanMode) => {
-    await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify({ endpoint: ep, demoMode: demo, encoderEndpoint: enc, fastwanMode: mode }));
+  const persistSettings = useCallback(async (
+    ep: string, demo: boolean, key: string, enc = encoderEndpoint,
+    mode = fastwanMode, sfMode = sfwanMode, odSettings = od, seedVal = seed,
+  ) => {
+    await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      endpoint: ep, demoMode: demo, encoderEndpoint: enc, fastwanMode: mode,
+      sfwanMode: sfMode, od: odSettings, seed: seedVal,
+    }));
     if (key) await SecureStore.setItemAsync('fastvideo.apiKey', key);
     else await SecureStore.deleteItemAsync('fastvideo.apiKey');
-  }, [encoderEndpoint, fastwanMode]);
+  }, [encoderEndpoint, fastwanMode, sfwanMode, od, seed]);
+  const updateOd = (patch: Partial<OdSettings>) => {
+    const next = { ...od, ...patch };
+    setOd(next);
+    persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, sfwanMode, next);
+  };
 
   const refreshOnDevice = useCallback(async () => {
     if (!bridge) return;
     // listGallery works without the native module (manifest fetch); weights need it.
+    // Weights state is per selected variant (+ upscaler when upscale is on).
     if (nativeAvailable(bridge)) {
-      try { setWeights(await bridge.getWeightsState()); } catch { setWeights(null); }
+      try { setWeights(await bridge.getWeightsState(odVariant, od.upscale > 0)); }
+      catch { setWeights(null); }
     }
     try {
       const items = await bridge.listGallery();
       setGallery(items);
       setGalleryId((prev) => prev ?? items[0]?.id ?? null);
     } catch { setGallery([]); }
-  }, [bridge]);
+  }, [bridge, odVariant, od.upscale]);
   useEffect(() => { if (onDevice) refreshOnDevice(); }, [onDevice, refreshOnDevice]);
   const downloadWeights = async () => {
     if (!bridge || downloading) return;
+    const info = variantInfo(odVariant);
     setDownloading(true); setDownloadProgress(null);
-    setStatus('Downloading on-device weights (~900 MB)…');
+    setStatus(`Downloading on-device weights for ${odVariant}${info ? ` (~${formatBytes(info.bytes)} DiT)` : ''}${od.upscale > 0 ? ' + upscaler' : ''}…`);
     try {
-      await bridge.prepareWeights((p) => {
-        setDownloadProgress(p); setProgress(p.fraction); setStatus(progressLabel(p));
-      });
-      setStatus('Weights ready — FastWan can now generate on device.');
+      await bridge.prepareWeights(
+        { variant: odVariant, includeUpscaler: od.upscale > 0 },
+        (p) => {
+          setDownloadProgress(p); setProgress(p.fraction); setStatus(progressLabel(p));
+        },
+      );
+      setStatus(`Weights ready — ${model.name} (${odVariant}) can now generate on device.`);
     } catch (e: any) {
       setStatus(`Weights download failed: ${e?.message ?? e}`);
     } finally { setDownloading(false); refreshOnDevice(); }
@@ -138,8 +189,7 @@ export default function App() {
   };
   const selectModel = (m: ModelCard) => {
     setModel(m); setVariant(m.variants[0].id); setPrompt(m.examples[0]);
-    applyDefaults(m.id === 'fastwan' && fastwanMode === 'on-device'
-      ? ON_DEVICE_DEFAULTS : (m.variants[0].defaults ?? m.defaults));
+    applyDefaults(m.variants[0].defaults ?? m.defaults);
     if (m.decoders) setDecoder(m.decoders[0]);
   };
   const selectVariant = (id: string) => {
@@ -174,10 +224,16 @@ export default function App() {
     } else if (job.status === 'cancelled') setStatus('Cancelled');
     else setStatus(`Failed: ${job.error ?? 'unknown server error'}`);
   };
-  const finishOnDevice = (videoUri: string, promptText: string) => {
+  const finishOnDevice = (
+    videoUri: string, promptText: string, stopped: boolean, framesWritten?: number,
+  ) => {
     const item: HistoryItem = {
-      id: `ondevice-${Date.now()}`, model: model.name, variant: 'on-device f4 + TAEHV',
-      prompt: promptText, videoUrl: videoUri, demo: false, onDevice: true, createdAt: Date.now(),
+      id: `ondevice-${Date.now()}`, model: model.name,
+      variant: historyVariantLabel({ ...odSelection, stopped }),
+      prompt: promptText, videoUrl: videoUri, demo: false, onDevice: true,
+      odMode, odVariant, odUpscale: od.upscale,
+      odWidth, odHeight, odFrames: framesWritten ?? odFrames, stopped,
+      createdAt: Date.now(),
     };
     setResult(item);
     setHistory((prev) => {
@@ -185,7 +241,9 @@ export default function App() {
       AsyncStorage.setItem(HISTORY_KEY, JSON.stringify(next)).catch(() => {});
       return next;
     });
-    setStatus('Generation complete — generated on device');
+    setStatus(stopped
+      ? `Stopped — partial video kept (${framesWritten ?? '?'} frames, generated on device)`
+      : 'Generation complete — generated on device');
     try { player.replace(videoUri); player.play(); } catch { /* source prop updates */ }
   };
   const generateOnDevice = async () => {
@@ -198,7 +256,10 @@ export default function App() {
     try {
       const galleryItem = gallery.find((g) => g.id === galleryId);
       let opts: Parameters<typeof runOnDeviceGenerate>[2] = {
-        seed, width, height, frames, steps,
+        seed, width: odWidth, height: odHeight, frames: odFrames,
+        steps: odMode === 'long' ? 4 : 3,
+        variant: odVariant, mode: odMode, upscale: od.upscale,
+        attention: od.attention, f16Mode: od.f16Mode, halfKv: od.halfKv,
       };
       let promptText = '';
       if (promptSource === 'gallery') {
@@ -213,14 +274,18 @@ export default function App() {
         opts = { ...opts, embedsBase64: embeds.embedsBase64, seqLen: embeds.seqLen };
         setStatus('Generating on device…');
       }
-      const { videoUri } = await runOnDeviceGenerate(
+      const generated = await runOnDeviceGenerate(
         bridge,
-        { available: bridgeAvailable, weights, promptSource, galleryId, customPrompt, encoderEndpoint },
+        {
+          available: bridgeAvailable, weights, promptSource, galleryId,
+          customPrompt, encoderEndpoint,
+          variant: odVariant, mode: odMode, upscale: od.upscale,
+        },
         opts,
         (p) => { setProgress(p.fraction); setStatus(`On device · ${progressLabel(p)}`); },
       );
       setProgress(1);
-      finishOnDevice(videoUri, promptText);
+      finishOnDevice(generated.videoUri, promptText, generated.stopped === true, generated.framesWritten);
     } catch (e: any) {
       setStatus(cancelRef.current ? 'Cancelled' : `Failed: ${e?.message ?? e}`);
     } finally { clearInterval(tick); setBusy(false); }
@@ -228,7 +293,14 @@ export default function App() {
   const cancelCurrent = () => {
     cancelRef.current = true;
     if (onDevice && bridge) bridge.cancelGenerate().catch(() => {});
-    setStatus('Cancelling…');
+    setStatus(onDevice && odMode === 'long'
+      ? 'Stopping after the current block — partial video will be kept…'
+      : 'Cancelling…');
+  };
+  const rollSeed = () => {
+    const next = Math.floor(Math.random() * 1_000_000);
+    setSeed(next);
+    persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, sfwanMode, od, next);
   };
   const generate = async () => {
     if (onDevice) { await generateOnDevice(); return; }
@@ -297,10 +369,11 @@ export default function App() {
       <StatusBar style="light" />
       <Text style={styles.hero}>FastVideo</Text>
       <Text style={styles.sub}>
-        Debuting H3 · FastWan · LTX-2.5 · LongLive. FastWan generates ON DEVICE
-        by default; H3 · SFwan · LTX · LongLive run on remote GPU (sizes are DiT-only).
+        Debuting H3 · FastWan · SFwan · LTX-2.5 · LongLive. FastWan (clip) and
+        SFwan (long) generate ON DEVICE by default, with optional ×2/×4 upscale;
+        H3 · LTX · LongLive run on remote GPU (sizes are DiT-only).
       </Text>
-      {demoMode && !onDevice && <Text style={styles.demoBanner}>DEMO MODE — results are sample video, not model output (demo never applies to on-device FastWan)</Text>}
+      {demoMode && !onDevice && <Text style={styles.demoBanner}>DEMO MODE — results are sample video, not model output (demo never applies to on-device generation)</Text>}
       {MODELS.map((m) => (
         <Pressable key={m.id} onPress={() => selectModel(m)} style={[styles.card, model.id === m.id && styles.cardActive]}>
           <Text style={styles.cardTitle}>{m.name}</Text>
@@ -308,15 +381,28 @@ export default function App() {
           <Text style={styles.cardMeta}>{m.ditSize} · {m.runtime}</Text>
         </Pressable>
       ))}
-      {model.id === 'fastwan' && (
+      {(model.id === 'fastwan' || model.id === 'sfwan') && (
         <>
-          <Text style={styles.h2}>FastWan mode</Text>
+          <Text style={styles.h2}>{model.name} mode</Text>
           <View style={styles.row}>
-            <Chip label="On device" active={fastwanMode === 'on-device'}
-              onPress={() => { setFastwanMode('on-device'); applyDefaults(ON_DEVICE_DEFAULTS); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'on-device'); }} />
-            <Chip label="Remote (Studio)" active={fastwanMode === 'remote'}
-              onPress={() => { setFastwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'remote'); }} />
+            <Chip label="On device" active={onDevice}
+              onPress={() => {
+                if (model.id === 'sfwan') { setSfwanMode('on-device'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, 'on-device'); }
+                else { setFastwanMode('on-device'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'on-device'); }
+              }} />
+            <Chip label="Remote (Studio)" active={!onDevice}
+              onPress={() => {
+                if (model.id === 'sfwan') { setSfwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, 'remote'); }
+                else { setFastwanMode('remote'); persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, 'remote'); }
+              }} />
           </View>
+          {onDevice && (
+            <Text style={styles.status}>
+              {odMode === 'long'
+                ? 'Long causal Self-Forcing on device: 3 latent frames/block, 4 forwards/block, KV cache. Stop finishes the current block and keeps the partial video. No re-prompt/extend.'
+                : 'Clip on device: 3-step DMD. Cancel discards the clip.'}
+            </Text>
+          )}
         </>
       )}
       {onDevice && (
@@ -325,13 +411,93 @@ export default function App() {
           <Text style={styles.cardBody}>{weightsUi.detail}</Text>
           {weightsUi.canDownload && (
             <Pressable style={[styles.generate, downloading && styles.generateBusy]} onPress={downloadWeights} disabled={downloading}>
-              <Text style={styles.generateText}>{downloading ? 'Downloading weights…' : 'Download weights (~900 MB)'}</Text>
+              <Text style={styles.generateText}>{downloading
+                ? 'Downloading weights…'
+                : `Download ${odVariant} weights (~${formatBytes((variantInfo(odVariant)?.bytes ?? 0) + 22_642_902 + (od.upscale > 0 ? 2_490_032 : 0))})`}</Text>
             </Pressable>
           )}
           {downloading && downloadProgress && (
             <>
               <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${Math.round(downloadProgress.fraction * 100)}%` }]} /></View>
               <Text style={styles.status}>{progressLabel(downloadProgress)}</Text>
+            </>
+          )}
+          <Text style={styles.h2}>Variant</Text>
+          <View style={styles.row}>
+            {variantsForMode(odMode).map((v) => (
+              <Chip key={v.key}
+                label={`${v.label} · ${formatBytes(v.bytes)}${v.mobile ? '' : ' · not phone-flagged'}`}
+                active={odVariant === v.key}
+                onPress={() => updateOd(odMode === 'long' ? { longVariant: v.key } : { clipVariant: v.key })} />
+            ))}
+          </View>
+          <Text style={styles.h2}>Size</Text>
+          <View style={styles.row}>
+            {sizesForMode(odMode).map((size) => (
+              <Chip key={size.label} label={size.label}
+                active={odWidth === size.width && odHeight === size.height}
+                onPress={() => updateOd(odMode === 'long'
+                  ? { longWidth: size.width, longHeight: size.height }
+                  : { clipWidth: size.width, clipHeight: size.height })} />
+            ))}
+          </View>
+          <Text style={styles.h2}>Length</Text>
+          <View style={styles.row}>
+            {lengthsForMode(odMode).map((f) => (
+              <Chip key={f} label={`${f} frames · ~${Math.round(f / 16)}s`}
+                active={odFrames === f}
+                onPress={() => updateOd(odMode === 'long' ? { longFrames: f } : { clipFrames: f })} />
+            ))}
+          </View>
+          <Text style={styles.h2}>Upscale (Real-ESRGAN)</Text>
+          <View style={styles.row}>
+            {[0, 2, 4].map((u) => (
+              <Chip key={u} label={u === 0 ? 'Off' : `×${u}`}
+                active={od.upscale === u}
+                onPress={() => updateOd({ upscale: u })} />
+            ))}
+          </View>
+          <Text style={styles.status}>
+            Output {odOut.width}×{odOut.height} · {odFrames} frames at 16 fps
+            {od.upscale > 0 ? ` (upscaled ×${od.upscale} from ${odWidth}×${odHeight}, streamed frame-by-frame to MP4)` : ''}
+          </Text>
+          {odWarnings.map((warning) => (
+            <Text key={warning} style={styles.gateNote}>{warning}</Text>
+          ))}
+          <Text style={styles.h2}>Seed</Text>
+          <View style={styles.row}>
+            <NumField label="Seed" value={seed} onChange={(n) => {
+              setSeed(n);
+              persistSettings(endpoint, demoMode, apiKey, encoderEndpoint, fastwanMode, sfwanMode, od, n);
+            }} />
+            <Chip label="Dice / random" onPress={rollSeed} />
+          </View>
+          <Text style={styles.h2}>Advanced</Text>
+          {odMode === 'clip' && (
+            <>
+              <Text style={styles.label}>Attention (auto = VSA 0.8 only at ≥81 frames, else dense)</Text>
+              <View style={styles.row}>
+                {(['auto', 'dense', 'vsa'] as AttentionMode[]).map((a) => (
+                  <Chip key={a} label={a} active={od.attention === a}
+                    onPress={() => updateOd({ attention: a })} />
+                ))}
+              </View>
+            </>
+          )}
+          <Text style={styles.label}>f16 kernels</Text>
+          <View style={styles.row}>
+            {(['off', 'on', 'attn-only'] as F16Mode[]).map((f) => (
+              <Chip key={f} label={f} active={od.f16Mode === f}
+                onPress={() => updateOd({ f16Mode: f })} />
+            ))}
+          </View>
+          {odMode === 'long' && (
+            <>
+              <Text style={styles.label}>Half-KV (16-bit K/V cache, mobile default)</Text>
+              <View style={styles.row}>
+                <Chip label="On" active={od.halfKv} onPress={() => updateOd({ halfKv: true })} />
+                <Chip label="Off" active={!od.halfKv} onPress={() => updateOd({ halfKv: false })} />
+              </View>
             </>
           )}
           <Text style={styles.h2}>Prompt source</Text>
@@ -392,15 +558,21 @@ export default function App() {
       </View>
       <TextInput style={styles.input} placeholder="Negative prompt (optional)" placeholderTextColor="#8a8f98" value={negative} onChangeText={setNegative} />
       </>)}
-      <View style={styles.row}>
-        <NumField label="Width" value={width} onChange={setWidth} />
-        <NumField label="Height" value={height} onChange={setHeight} />
-        <NumField label="Frames" value={frames} onChange={setFrames} />
-        <NumField label="Steps" value={steps} onChange={setSteps} />
-        <NumField label="Seed" value={seed} onChange={setSeed} />
-      </View>
+      {!onDevice && (
+        <View style={styles.row}>
+          <NumField label="Width" value={width} onChange={setWidth} />
+          <NumField label="Height" value={height} onChange={setHeight} />
+          <NumField label="Frames" value={frames} onChange={setFrames} />
+          <NumField label="Steps" value={steps} onChange={setSteps} />
+          <NumField label="Seed" value={seed} onChange={setSeed} />
+        </View>
+      )}
       <Pressable style={[styles.generate, busy && styles.generateBusy]} onPress={busy ? cancelCurrent : generate}>
-        <Text style={styles.generateText}>{busy ? 'Cancel' : onDevice ? 'Generate on device' : `Generate with ${model.name}`}</Text>
+        <Text style={styles.generateText}>{busy
+          ? (onDevice && odMode === 'long' ? 'Stop (keep partial)' : 'Cancel')
+          : onDevice
+            ? (odMode === 'long' ? 'Generate long video on device' : 'Generate clip on device')
+            : `Generate with ${model.name}`}</Text>
       </Pressable>
       <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} /></View>
       <Text style={styles.status}>{status}{busy ? ` · ${elapsed}s` : ''}</Text>

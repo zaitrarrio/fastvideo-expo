@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import {
-  EXPECTED_TOTAL_BYTES, bytesToBase64, clampFraction, encoderUrl,
+  CLIP_LENGTHS, CLIP_SIZES, EXPECTED_TOTAL_BYTES, LONG_LENGTHS, LONG_SIZES,
+  bytesToBase64, clampFraction, defaultVariantForMode, encoderUrl,
   f32BitsToF16Bits, fetchCustomEmbeds, formatBytes, generateGate,
-  loadNativeBridge, nativeAvailable, parseEncoderBlob, parseEncoderJson,
-  progressLabel, runOnDeviceGenerate, weightsUiState,
+  historyVariantLabel, loadNativeBridge, longCacheFrames, nativeAvailable,
+  onDeviceWarnings, outputDims, parseEncoderBlob, parseEncoderJson,
+  progressLabel, runOnDeviceGenerate, variantInfo, variantsForMode, weightsUiState,
 } from '../src/ondevice.ts';
 
 const ready = { status: 'ready', ditBytes: 877080928, taeBytes: 22642902, expectedDitBytes: 877080928, expectedTaeBytes: 22642902 };
@@ -170,4 +172,57 @@ test('native bridge absent in node / Expo Go-like context -> unavailable, no thr
   assert.equal(loadNativeBridge(), null);
   assert.equal(nativeAvailable(null), false);
   assert.equal(nativeAvailable({ isNativeAvailable: () => { throw new Error('no native'); } }), false);
+});
+
+test('on-device mode constants mirror fastwan.dev', () => {
+  assert.deepEqual(CLIP_SIZES.map((s) => s.label), ['832×480', '480×832', '640×352', '480×272']);
+  assert.deepEqual(LONG_SIZES.map((s) => s.label), ['320×192', '480×272', '640×352']);
+  assert.deepEqual(CLIP_LENGTHS, [81, 49, 33, 17]);
+  assert.deepEqual(LONG_LENGTHS, [165, 321, 477, 969]);
+  assert.deepEqual(variantsForMode('clip').map((v) => v.key), ['f4', 'i8', 'f16']);
+  assert.deepEqual(variantsForMode('long').map((v) => v.key), ['sf4', 'si8', 'sf16']);
+  assert.equal(defaultVariantForMode('clip'), 'f4');
+  assert.equal(defaultVariantForMode('long'), 'sf4');
+  assert.equal(variantInfo('f4').mobile, true);
+  assert.equal(variantInfo('sf4').mobile, true);
+  assert.equal(variantInfo('f16').mobile, false);
+  assert.equal(variantInfo('sf16').bytes, 2838076944);
+  assert.equal(longCacheFrames(320, 192), 12);
+  assert.equal(longCacheFrames(480, 272), 9);
+  assert.equal(longCacheFrames(640, 352), 9);
+  assert.deepEqual(outputDims({ width: 480, height: 272, upscale: 2 }), { width: 960, height: 544 });
+  assert.deepEqual(outputDims({ width: 480, height: 272, upscale: 0 }), { width: 480, height: 272 });
+});
+
+test('on-device warnings: non-mobile variant, x4, 832x480; quiet defaults', () => {
+  const quiet = onDeviceWarnings({ mode: 'clip', variant: 'f4', width: 480, height: 272, frames: 33, upscale: 0 });
+  assert.deepEqual(quiet, []);
+  const quietLong = onDeviceWarnings({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 2 });
+  assert.deepEqual(quietLong, []);
+  const loud = onDeviceWarnings({ mode: 'clip', variant: 'f16', width: 832, height: 480, frames: 81, upscale: 4 });
+  assert.equal(loud.length, 3);
+  assert.match(loud[0], /not phone-flagged/);
+  assert.match(loud[1], /832×480/);
+  assert.match(loud[2], /3328×1920/);
+  assert.match(
+    onDeviceWarnings({ mode: 'long', variant: 'si8', width: 320, height: 192, frames: 969, upscale: 0 }).join(' '),
+    /not phone-flagged.*969 frames/s);
+});
+
+test('history label + gate per variant/upscale', () => {
+  assert.equal(
+    historyVariantLabel({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 2 }),
+    'on-device long sf4 · 480×272 · 165f · ×2');
+  assert.match(
+    historyVariantLabel({ mode: 'long', variant: 'sf4', width: 480, height: 272, frames: 165, upscale: 0, stopped: true }),
+    /stopped \(partial\)/);
+  const sf4Ready = { status: 'ready', variant: 'sf4', ditBytes: 837162584, taeBytes: 22642902, upscalerBytes: 2490032, expectedDitBytes: 837162584, expectedTaeBytes: 22642902, expectedUpscalerBytes: 2490032, includeUpscaler: true };
+  const base = { available: true, weights: sf4Ready, promptSource: 'gallery', galleryId: 'fox', variant: 'sf4', mode: 'long', upscale: 2 };
+  assert.equal(generateGate(base).ok, true);
+  assert.match(generateGate({ ...base, variant: 'f4' }).reason, /cannot run in long mode/);
+  assert.match(generateGate({ ...base, weights: { ...sf4Ready, variant: 'si8' }, variant: 'sf4' }).reason, /Weights state is for variant si8/);
+  assert.match(generateGate({ ...base, weights: { ...sf4Ready, includeUpscaler: false } }).reason, /Real-ESRGAN/);
+  assert.match(generateGate({ ...base, upscale: 3 }).reason, /×2, or ×4/);
+  const ui = weightsUiState(true, { ...sf4Ready, status: 'missing', ditBytes: 0, taeBytes: 0, upscalerBytes: 0 }, 'sf4');
+  assert.match(ui.detail, /sf4 DiT \+ TAEHV \+ Real-ESRGAN upscaler/);
 });

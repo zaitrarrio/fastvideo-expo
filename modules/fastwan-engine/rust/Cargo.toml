@@ -2,7 +2,7 @@
 name = "fastwan-engine-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "C ABI over fastwan-rs (native wgpu -> Metal on iOS) for the FastVideo Expo module: on-device FastWan 1.3B f4 + TAEHV generation."
+description = "C ABI over fastwan-rs (native wgpu -> Metal on iOS) for the FastVideo Expo module: on-device FastWan clip + Self-Forcing long + TAEHV + Real-ESRGAN upscale."
 license = "MIT OR Apache-2.0"
 publish = false
 

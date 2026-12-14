@@ -7,9 +7,15 @@
  *
  * Verified live 2026-12-14:
  *   GET https://weights.fastwan.dev/v1/manifest.json
- *     variants.f4 = { file: "fastwan-1.3b-f4.safetensors", bytes: 877080928, mobile: true }
- *     tae         = { file: "taew2_1.safetensors",         bytes: 22642902 }
- *     gallery     = "gallery/gallery.json"
+ *     variants.f4  = { file: "fastwan-1.3b-f4.safetensors",       bytes: 877080928,  mobile: true }
+ *     variants.i8  = { file: "fastwan-1.3b-i8.safetensors",       bytes: 1562717184 }
+ *     variants.f16 = { file: "fastwan-1.3b-f16.safetensors",      bytes: 2979733280 }
+ *     variants.sf4 = { file: "self-forcing-1.3b-f4.safetensors",  bytes: 837162584,  causal: true, mobile: true }
+ *     variants.si8 = { file: "self-forcing-1.3b-i8.safetensors",  bytes: 1489624408, causal: true }
+ *     variants.sf16= { file: "self-forcing-1.3b-f16.safetensors", bytes: 2838076944, causal: true }
+ *     tae          = { file: "taew2_1.safetensors",               bytes: 22642902 }
+ *     upscaler     = { file: "realesr-animevideov3.safetensors",   bytes: 2490032, scale: 4 }
+ *     gallery      = "gallery/gallery.json"
  *   GET https://weights.fastwan.dev/v1/gallery/gallery.json
  *     { prompts: [{ prompt, tokens, file: "01-....safetensors" }, ...] }  (16 entries)
  *   Each gallery file is a safetensors file with one F16 tensor
@@ -34,6 +40,43 @@ export const EXPECTED_DIT_BYTES = 877_080_928;
 export const EXPECTED_TAE_BYTES = 22_642_902;
 export const EXPECTED_DIT_FILE = 'fastwan-1.3b-f4.safetensors';
 export const EXPECTED_TAE_FILE = 'taew2_1.safetensors';
+export const EXPECTED_UPSCALER_BYTES = 2_490_032;
+export const EXPECTED_UPSCALER_FILE = 'realesr-animevideov3.safetensors';
+
+/** DiT variant keys in the manifest. Clip: f4/i8/f16. Long (causal): sf4/si8/sf16. */
+export type VariantKey = 'f4' | 'i8' | 'f16' | 'sf4' | 'si8' | 'sf16';
+export const CLIP_VARIANT_KEYS: VariantKey[] = ['f4', 'i8', 'f16'];
+export const LONG_VARIANT_KEYS: VariantKey[] = ['sf4', 'si8', 'sf16'];
+
+export type VariantSpec = {
+  file: string;
+  bytes: number;
+  label?: string;
+  name?: string;
+  /** Long causal (Self-Forcing) checkpoint. */
+  causal: boolean;
+  /** Flagged mobile in the manifest (only f4 and sf4 are). */
+  mobile: boolean;
+};
+
+/** Fallback variant specs from the manifest as verified 2026-12-14. */
+export const EXPECTED_VARIANTS: Record<VariantKey, VariantSpec> = {
+  f4: { file: 'fastwan-1.3b-f4.safetensors', bytes: 877_080_928, label: '4-bit', causal: false, mobile: true },
+  i8: { file: 'fastwan-1.3b-i8.safetensors', bytes: 1_562_717_184, label: 'int8', causal: false, mobile: false },
+  f16: { file: 'fastwan-1.3b-f16.safetensors', bytes: 2_979_733_280, label: 'f16', causal: false, mobile: false },
+  sf4: { file: 'self-forcing-1.3b-f4.safetensors', bytes: 837_162_584, label: 'Long video (Self-Forcing) · 4-bit', causal: true, mobile: true },
+  si8: { file: 'self-forcing-1.3b-i8.safetensors', bytes: 1_489_624_408, label: 'Long video (Self-Forcing) · int8', causal: true, mobile: false },
+  sf16: { file: 'self-forcing-1.3b-f16.safetensors', bytes: 2_838_076_944, label: 'Long video (Self-Forcing) · f16', causal: true, mobile: false },
+};
+
+export function isVariantKey(value: unknown): value is VariantKey {
+  return typeof value === 'string' && value in EXPECTED_VARIANTS;
+}
+
+/** 'clip' for f4/i8/f16, 'long' for the causal sf4/si8/sf16. */
+export function variantMode(variant: VariantKey): 'clip' | 'long' {
+  return EXPECTED_VARIANTS[variant].causal ? 'long' : 'clip';
+}
 
 export type WeightsFileSpec = {
   file: string;
@@ -41,8 +84,13 @@ export type WeightsFileSpec = {
 };
 
 export type WeightsManifest = {
+  /** All DiT variants keyed by variant key (extra manifest keys tolerated). */
+  variants: Record<string, VariantSpec>;
+  /** The mobile clip variant (variants.f4), kept for existing callers. */
   dit: WeightsFileSpec;
   tae: WeightsFileSpec;
+  /** Real-ESRGAN upscaler spec, when the manifest carries one. */
+  upscaler?: WeightsFileSpec & { scale?: number };
   /** Path of gallery.json relative to WEIGHTS_BASE_URL, e.g. "gallery/gallery.json". */
   galleryPath: string;
 };
@@ -74,22 +122,51 @@ function parseFileSpec(value: unknown, label: string): WeightsFileSpec {
   return { file, bytes };
 }
 
-/** Parse manifest.json, selecting the mobile f4 DiT variant. Throws on any shape mismatch. */
+function parseVariantSpec(value: unknown, label: string): VariantSpec {
+  const spec = parseFileSpec(value, label);
+  const record = value as Record<string, unknown>;
+  return {
+    ...spec,
+    label: typeof record.label === 'string' ? record.label : undefined,
+    name: typeof record.name === 'string' ? record.name : undefined,
+    causal: record.causal === true,
+    mobile: record.mobile === true,
+  };
+}
+
+/**
+ * Parse manifest.json: every DiT variant (with label/causal/mobile/name
+ * when present; unknown extra keys are tolerated), the TAE decoder, the
+ * optional upscaler, and the gallery path. Throws on any shape mismatch.
+ */
 export function parseManifest(json: unknown): WeightsManifest {
   if (!isRecord(json)) {
     throw new Error('FastWan manifest: top level is not an object');
   }
-  const variants = json.variants;
-  if (!isRecord(variants)) {
+  const rawVariants = json.variants;
+  if (!isRecord(rawVariants)) {
     throw new Error('FastWan manifest: variants is missing or not an object');
   }
-  const dit = parseFileSpec(variants.f4, 'variants.f4');
+  const variants: Record<string, VariantSpec> = {};
+  for (const [key, value] of Object.entries(rawVariants)) {
+    variants[key] = parseVariantSpec(value, `variants.${key}`);
+  }
+  if (!variants.f4) {
+    throw new Error('FastWan manifest: variants.f4 is missing or not an object');
+  }
+  const dit = variants.f4;
   const tae = parseFileSpec(json.tae, 'tae');
+  let upscaler: WeightsManifest['upscaler'];
+  if (json.upscaler !== undefined) {
+    const spec = parseFileSpec(json.upscaler, 'upscaler');
+    const scale = (json.upscaler as Record<string, unknown>).scale;
+    upscaler = { ...spec, scale: typeof scale === 'number' ? scale : undefined };
+  }
   const galleryPath = json.gallery;
   if (typeof galleryPath !== 'string' || galleryPath.length === 0) {
     throw new Error('FastWan manifest: gallery path is missing');
   }
-  return { dit, tae, galleryPath };
+  return { variants, dit, tae, upscaler, galleryPath };
 }
 
 /** Parse gallery.json into entries whose id is the embed file name. Throws on shape mismatch. */
@@ -170,6 +247,36 @@ export function resolveSeqLen(embedsByteLength: number, seqLen?: number): number
   return embedsByteLength / bytesPerToken;
 }
 
+/**
+ * ready iff the variant DiT + TAE (and the upscaler, when included) are
+ * present at exactly the expected size.
+ */
+export function weightsStatusForVariant(
+  ditBytes: number,
+  taeBytes: number,
+  upscalerBytes: number,
+  expectedDitBytes: number,
+  expectedTaeBytes: number = EXPECTED_TAE_BYTES,
+  expectedUpscalerBytes: number = EXPECTED_UPSCALER_BYTES,
+  includeUpscaler: boolean = false
+): WeightsStatus {
+  const ready =
+    ditBytes === expectedDitBytes &&
+    taeBytes === expectedTaeBytes &&
+    (!includeUpscaler || upscalerBytes === expectedUpscalerBytes);
+  if (ready) {
+    return 'ready';
+  }
+  if (ditBytes > 0 || taeBytes > 0 || (includeUpscaler && upscalerBytes > 0)) {
+    return 'partial';
+  }
+  return 'missing';
+}
+
+export type GenerateMode = 'clip' | 'long';
+export type AttentionMode = 'auto' | 'dense' | 'vsa';
+export type F16Mode = 'off' | 'on' | 'attn-only';
+
 export type GenerateOptions = {
   galleryId?: string;
   embedsBase64?: string;
@@ -178,10 +285,30 @@ export type GenerateOptions = {
   width: number;
   height: number;
   frames: number;
+  /** Clip: fixed 3 (DMD). Long: 4 forwards/block (informational; engine-fixed). */
   steps: number;
+  /** DiT variant; default f4 (clip) / sf4 (long). Must match `mode`. */
+  variant?: VariantKey;
+  /** Default: derived from `variant`, else 'clip'. */
+  mode?: GenerateMode;
+  /** Real-ESRGAN upscale: 0 (off, default), 2, or 4. */
+  upscale?: 0 | 2 | 4;
+  /** Clip only. Default 'auto' (VSA 0.8 only at >= 81 frames). */
+  attention?: AttentionMode;
+  /** f16 math kernels. Default 'off'. */
+  f16Mode?: F16Mode;
+  /** Long only: 16-bit K/V cache. Default true (mobile). */
+  halfKv?: boolean;
 };
 
-/** Validate generate options; returns a normalized copy (seqLen resolved for base64 embeds). */
+/** Long-mode length rule: frames = 9 + 12k within 9..969. */
+export function isValidLongFrames(frames: number): boolean {
+  return (
+    Number.isInteger(frames) && frames >= 9 && frames <= 969 && (frames - 9) % 12 === 0
+  );
+}
+
+/** Validate generate options; returns a normalized copy (mode/variant/upscale/attention/f16Mode/halfKv defaulted, seqLen resolved for base64 embeds). */
 export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions {
   const hasGallery = typeof opts.galleryId === 'string' && opts.galleryId.length > 0;
   const hasEmbeds = typeof opts.embedsBase64 === 'string' && opts.embedsBase64.length > 0;
@@ -198,24 +325,82 @@ export function validateGenerateOptions(opts: GenerateOptions): GenerateOptions 
       throw new Error(`${label} must be a positive integer, got ${value}`);
     }
   }
+  // Mode / variant: causal variants (sf4/si8/sf16) are long-only, clip
+  // variants (f4/i8/f16) are clip-only.
+  const mode: GenerateMode = opts.mode ?? (opts.variant ? variantMode(opts.variant) : 'clip');
+  if (mode !== 'clip' && mode !== 'long') {
+    throw new Error(`mode must be 'clip' or 'long', got ${opts.mode}`);
+  }
+  const variant: VariantKey = opts.variant ?? (mode === 'long' ? 'sf4' : 'f4');
+  if (!isVariantKey(variant)) {
+    throw new Error(
+      `variant must be one of ${Object.keys(EXPECTED_VARIANTS).join('/')}, got ${opts.variant}`
+    );
+  }
+  if (variantMode(variant) !== mode) {
+    throw new Error(
+      `variant ${variant} is a ${variantMode(variant)} checkpoint and cannot run in ${mode} mode`
+    );
+  }
+  const upscale = opts.upscale ?? 0;
+  if (upscale !== 0 && upscale !== 2 && upscale !== 4) {
+    throw new Error(`upscale must be 0, 2, or 4, got ${opts.upscale}`);
+  }
+  const attention: AttentionMode = opts.attention ?? 'auto';
+  if (attention !== 'auto' && attention !== 'dense' && attention !== 'vsa') {
+    throw new Error(`attention must be 'auto', 'dense', or 'vsa', got ${opts.attention}`);
+  }
+  if (mode === 'long' && attention !== 'auto') {
+    throw new Error('attention applies to clip mode only (the causal path is dense)');
+  }
+  const f16Mode: F16Mode = opts.f16Mode ?? 'off';
+  if (f16Mode !== 'off' && f16Mode !== 'on' && f16Mode !== 'attn-only') {
+    throw new Error(`f16Mode must be 'off', 'on', or 'attn-only', got ${opts.f16Mode}`);
+  }
+  const halfKv = opts.halfKv ?? true;
+  if (mode === 'clip' && opts.halfKv === true) {
+    throw new Error('halfKv applies to long mode only (clip has no K/V cache)');
+  }
   // Engine geometry rules (rust/include/fastwan_engine.h): width/height are
-  // multiples of 16 (VAE 8x * patch 2), frames is 4n+1, and steps is fixed
-  // at 3 (the DMD schedule [1000, 757, 522]).
+  // multiples of 16 (VAE 8x * patch 2). Clip frames is 4n+1 with steps
+  // fixed at 3 (the DMD schedule [1000, 757, 522]); long frames is
+  // 9 + 12k within 9..969 (9 first block, then 12/block) with 4
+  // forwards/block.
   if (opts.width % 16 !== 0 || opts.height % 16 !== 0) {
     throw new Error(`width and height must be multiples of 16, got ${opts.width}x${opts.height}`);
   }
-  if (opts.frames % 4 !== 1) {
-    throw new Error(`frames must be 4n+1 (e.g. 33, 49), got ${opts.frames}`);
-  }
-  if (opts.steps !== 3) {
-    throw new Error(`steps must be 3 (FastWan's fixed DMD schedule), got ${opts.steps}`);
+  if (mode === 'clip') {
+    if (opts.frames % 4 !== 1) {
+      throw new Error(`frames must be 4n+1 (e.g. 33, 49), got ${opts.frames}`);
+    }
+    if (opts.steps !== 3) {
+      throw new Error(`steps must be 3 (FastWan's fixed DMD schedule), got ${opts.steps}`);
+    }
+  } else {
+    if (!isValidLongFrames(opts.frames)) {
+      throw new Error(
+        `long-mode frames must be 9 + 12k within 9..969 (e.g. 165, 321, 477, 969), got ${opts.frames}`
+      );
+    }
+    if (opts.steps !== 4) {
+      throw new Error(`steps must be 4 in long mode (4 forwards/block), got ${opts.steps}`);
+    }
   }
   if (!Number.isInteger(opts.seed) || opts.seed < 0) {
     throw new Error(`seed must be a non-negative integer, got ${opts.seed}`);
   }
+  const normalized: GenerateOptions = {
+    ...opts,
+    mode,
+    variant,
+    upscale,
+    attention,
+    f16Mode,
+    halfKv,
+  };
   if (hasEmbeds) {
     const seqLen = resolveSeqLen(base64DecodedLength(opts.embedsBase64 as string), opts.seqLen);
-    return { ...opts, seqLen };
+    return { ...normalized, seqLen };
   }
-  return { ...opts };
+  return normalized;
 }

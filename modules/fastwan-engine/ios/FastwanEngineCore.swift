@@ -16,10 +16,21 @@ enum FastwanError: Error, LocalizedError {
 
 struct FastwanWeightsState {
   var status: String
+  var variant: String
   var ditBytes: Int64
   var taeBytes: Int64
+  var upscalerBytes: Int64
   var expectedDitBytes: Int64
   var expectedTaeBytes: Int64
+  var expectedUpscalerBytes: Int64
+  var includeUpscaler: Bool
+}
+
+struct FastwanGenerateResult {
+  var videoUri: String
+  var framesWritten: Int
+  /// Long mode: Stop ended the run early; videoUri is the partial video.
+  var stopped: Bool
 }
 
 struct FastwanGalleryPrompt {
@@ -36,6 +47,18 @@ struct FastwanGenerateOptions {
   var height: Int
   var frames: Int
   var steps: Int
+  /// DiT variant key: clip f4/i8/f16, long sf4/si8/sf16.
+  var variant: String
+  /// "clip" or "long" (must match the variant's causal flag).
+  var mode: String
+  /// Real-ESRGAN upscale: 0 (off), 2, or 4.
+  var upscale: Int
+  /// Clip only: "auto", "dense", or "vsa".
+  var attention: String
+  /// f16 math kernels: "off", "on", or "attn-only".
+  var f16Mode: String
+  /// Long only: 16-bit K/V cache.
+  var halfKv: Bool
 }
 
 /// Weights/gallery storage, downloads, and generation orchestration.
@@ -46,11 +69,25 @@ final class FastwanEngineCore {
   // prepareWeights() re-reads the live manifest and verifies against the
   // sizes found there; these constants are the pre-fetch fallback.
   static let baseURL = URL(string: "https://weights.fastwan.dev/v1/")!
-  static let defaultDitFile = "fastwan-1.3b-f4.safetensors"
   static let defaultTaeFile = "taew2_1.safetensors"
-  static let defaultExpectedDitBytes: Int64 = 877_080_928
   static let defaultExpectedTaeBytes: Int64 = 22_642_902
+  static let defaultUpscalerFile = "realesr-animevideov3.safetensors"
+  static let defaultExpectedUpscalerBytes: Int64 = 2_490_032
   static let embedDim = 4096
+
+  /// DiT variants from the live manifest (verified 2026-12-14): clip
+  /// f4/i8/f16, long causal sf4/si8/sf16. Only f4 and sf4 carry the
+  /// manifest's `mobile: true` flag. prepareWeights() re-reads the live
+  /// manifest and verifies against the sizes found there; these are the
+  /// pre-fetch fallback. Variant files coexist in weights/.
+  static let variantFiles: [String: (file: String, bytes: Int64, causal: Bool, mobile: Bool)] = [
+    "f4": ("fastwan-1.3b-f4.safetensors", 877_080_928, false, true),
+    "i8": ("fastwan-1.3b-i8.safetensors", 1_562_717_184, false, false),
+    "f16": ("fastwan-1.3b-f16.safetensors", 2_979_733_280, false, false),
+    "sf4": ("self-forcing-1.3b-f4.safetensors", 837_162_584, true, true),
+    "si8": ("self-forcing-1.3b-i8.safetensors", 1_489_624_408, true, false),
+    "sf16": ("self-forcing-1.3b-f16.safetensors", 2_838_076_944, true, false),
+  ]
 
   typealias EventSink = (_ eventName: String, _ payload: [String: Any?]) -> Void
   private let eventSink: EventSink
@@ -100,17 +137,24 @@ final class FastwanEngineCore {
 
   // MARK: - Manifest / gallery models
 
+  /// One downloadable file. Extra manifest keys (label/causal/mobile/
+  /// name on variants, scale on the upscaler) are optional so Codable
+  /// tolerates the live manifest shape.
   struct FileSpec: Codable {
     var file: String
     var bytes: Int64
+    var label: String?
+    var name: String?
+    var causal: Bool?
+    var mobile: Bool?
+    var scale: Int?
   }
 
   struct Manifest: Codable {
     var variants: [String: FileSpec]
     var tae: FileSpec
+    var upscaler: FileSpec?
     var gallery: String
-
-    var dit: FileSpec? { variants["f4"] }
   }
 
   struct GalleryEntry: Codable {
@@ -128,18 +172,35 @@ final class FastwanEngineCore {
     return try? JSONDecoder().decode(Manifest.self, from: data)
   }
 
-  private func ditSpec() -> FileSpec {
-    loadCachedManifest()?.dit
-      ?? FileSpec(file: Self.defaultDitFile, bytes: Self.defaultExpectedDitBytes)
+  func ditSpec(variant: String) -> FileSpec? {
+    if let spec = loadCachedManifest()?.variants[variant] {
+      return spec
+    }
+    guard let fallback = Self.variantFiles[variant] else { return nil }
+    return FileSpec(
+      file: fallback.file, bytes: fallback.bytes, label: nil, name: nil,
+      causal: fallback.causal, mobile: fallback.mobile, scale: nil)
   }
 
   private func taeSpec() -> FileSpec {
     loadCachedManifest()?.tae
-      ?? FileSpec(file: Self.defaultTaeFile, bytes: Self.defaultExpectedTaeBytes)
+      ?? FileSpec(
+        file: Self.defaultTaeFile, bytes: Self.defaultExpectedTaeBytes,
+        label: nil, name: nil, causal: nil, mobile: nil, scale: nil)
   }
 
-  var ditURL: URL { weightsDirectory.appendingPathComponent(ditSpec().file) }
+  func upscalerSpec() -> FileSpec {
+    loadCachedManifest()?.upscaler
+      ?? FileSpec(
+        file: Self.defaultUpscalerFile, bytes: Self.defaultExpectedUpscalerBytes,
+        label: nil, name: nil, causal: nil, mobile: nil, scale: 4)
+  }
+
+  func ditURL(variant: String) -> URL? {
+    ditSpec(variant: variant).map { weightsDirectory.appendingPathComponent($0.file) }
+  }
   var taeURL: URL { weightsDirectory.appendingPathComponent(taeSpec().file) }
+  var upscalerURL: URL { weightsDirectory.appendingPathComponent(upscalerSpec().file) }
 
   private func fetchManifest() throws -> Manifest {
     let url = Self.baseURL.appendingPathComponent("manifest.json")
@@ -150,7 +211,7 @@ final class FastwanEngineCore {
     } catch {
       throw FastwanError.message("FastWan manifest is malformed: \(error.localizedDescription)")
     }
-    guard manifest.dit != nil else {
+    guard manifest.variants["f4"] != nil else {
       throw FastwanError.message("FastWan manifest has no variants.f4 (mobile) entry")
     }
     try ensureDirectories()
@@ -183,25 +244,37 @@ final class FastwanEngineCore {
 
   // MARK: - Weights state
 
-  func weightsState() -> FastwanWeightsState {
-    let dit = ditSpec()
+  /// On-disk state for one variant (+ TAE, + upscaler when included).
+  /// Unknown variants report `missing` with zero expected DiT bytes;
+  /// prepareWeights/generate reject them with a clear error.
+  func weightsState(variant: String = "f4", includeUpscaler: Bool = false) -> FastwanWeightsState {
+    let dit = ditSpec(variant: variant)
     let tae = taeSpec()
-    let ditBytes = fileSize(at: weightsDirectory.appendingPathComponent(dit.file))
+    let upscaler = upscalerSpec()
+    let ditBytes = dit.map { fileSize(at: weightsDirectory.appendingPathComponent($0.file)) } ?? 0
     let taeBytes = fileSize(at: weightsDirectory.appendingPathComponent(tae.file))
+    let upscalerBytes = fileSize(at: weightsDirectory.appendingPathComponent(upscaler.file))
+    let expectedDitBytes = dit?.bytes ?? 0
+    let ready = dit != nil && ditBytes == expectedDitBytes && taeBytes == tae.bytes
+      && (!includeUpscaler || upscalerBytes == upscaler.bytes)
     let status: String
-    if ditBytes == dit.bytes && taeBytes == tae.bytes {
+    if ready {
       status = "ready"
-    } else if ditBytes > 0 || taeBytes > 0 {
+    } else if ditBytes > 0 || taeBytes > 0 || (includeUpscaler && upscalerBytes > 0) {
       status = "partial"
     } else {
       status = "missing"
     }
     return FastwanWeightsState(
       status: status,
+      variant: variant,
       ditBytes: ditBytes,
       taeBytes: taeBytes,
-      expectedDitBytes: dit.bytes,
-      expectedTaeBytes: tae.bytes)
+      upscalerBytes: upscalerBytes,
+      expectedDitBytes: expectedDitBytes,
+      expectedTaeBytes: tae.bytes,
+      expectedUpscalerBytes: upscaler.bytes,
+      includeUpscaler: includeUpscaler)
   }
 
   // MARK: - Progress events (throttled)
@@ -253,7 +326,11 @@ final class FastwanEngineCore {
 
   // MARK: - prepareWeights
 
-  func prepareWeights(completion: @escaping (Result<Void, Error>) -> Void) {
+  func prepareWeights(
+    variant: String = "f4",
+    includeUpscaler: Bool = false,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
     stateLock.lock()
     if prepareInFlight {
       stateLock.unlock()
@@ -271,7 +348,7 @@ final class FastwanEngineCore {
       }
       let result: Result<Void, Error>
       do {
-        try self.prepareWeightsSync()
+        try self.prepareWeightsSync(variant: variant, includeUpscaler: includeUpscaler)
         result = .success(())
       } catch {
         result = .failure(error)
@@ -283,12 +360,19 @@ final class FastwanEngineCore {
     }
   }
 
-  private func prepareWeightsSync() throws {
+  private func prepareWeightsSync(variant: String, includeUpscaler: Bool) throws {
+    guard Self.variantFiles[variant] != nil else {
+      throw FastwanError.message(
+        "Unknown FastWan variant '\(variant)' (expected f4/i8/f16/sf4/si8/sf16)")
+    }
     try ensureDirectories()
     emitWeightsProgress(phase: "manifest", downloaded: 0, total: 1, force: true)
     let manifest = try fetchManifest()
-    guard let dit = manifest.dit else {
-      throw FastwanError.message("FastWan manifest has no variants.f4 (mobile) entry")
+    guard let dit = manifest.variants[variant] else {
+      throw FastwanError.message("FastWan manifest has no variants.\(variant) entry")
+    }
+    if includeUpscaler && manifest.upscaler == nil {
+      throw FastwanError.message("FastWan manifest has no upscaler entry")
     }
     let gallery = try fetchGallery(manifest: manifest)
 
@@ -297,13 +381,19 @@ final class FastwanEngineCore {
     let galleryEstimate = gallery.prompts.reduce(Int64(0)) {
       $0 + Int64($1.tokens) * Int64(Self.embedDim) * 2 + 512
     }
-    let totalBytes = dit.bytes + manifest.tae.bytes + galleryEstimate
+    let upscalerBytes = includeUpscaler ? (manifest.upscaler?.bytes ?? 0) : 0
+    let totalBytes = dit.bytes + manifest.tae.bytes + upscalerBytes + galleryEstimate
     var completedBytes: Int64 = 0
 
     try downloadVerified(
       spec: dit, phase: "dit", totalBytes: totalBytes, completedBytes: &completedBytes)
     try downloadVerified(
       spec: manifest.tae, phase: "tae", totalBytes: totalBytes, completedBytes: &completedBytes)
+    if includeUpscaler, let upscaler = manifest.upscaler {
+      try downloadVerified(
+        spec: upscaler, phase: "upscaler", totalBytes: totalBytes,
+        completedBytes: &completedBytes)
+    }
 
     for entry in gallery.prompts {
       let estimate = Int64(entry.tokens) * Int64(Self.embedDim) * 2 + 512
@@ -336,11 +426,14 @@ final class FastwanEngineCore {
     }
 
     emitWeightsProgress(phase: "verify", downloaded: totalBytes, total: totalBytes, force: true)
-    let state = weightsState()
+    let state = weightsState(variant: variant, includeUpscaler: includeUpscaler)
     guard state.status == "ready" else {
       throw FastwanError.message(
-        "Weights verification failed: DiT \(state.ditBytes)/\(state.expectedDitBytes) bytes, "
-          + "TAE \(state.taeBytes)/\(state.expectedTaeBytes) bytes")
+        "Weights verification failed for variant \(variant): "
+          + "DiT \(state.ditBytes)/\(state.expectedDitBytes) bytes, "
+          + "TAE \(state.taeBytes)/\(state.expectedTaeBytes) bytes"
+          + (includeUpscaler
+            ? ", upscaler \(state.upscalerBytes)/\(state.expectedUpscalerBytes) bytes" : ""))
     }
     emitWeightsProgress(phase: "ready", downloaded: totalBytes, total: totalBytes, force: true)
   }

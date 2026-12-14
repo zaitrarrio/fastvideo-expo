@@ -26,11 +26,11 @@ class FastwanEngineModule : Module() {
       false
     }
 
-    AsyncFunction("getWeightsState") {
+    AsyncFunction("getWeightsState") { _: String, _: Boolean ->
       throw FastwanUnavailableException()
     }
 
-    AsyncFunction("prepareWeights") {
+    AsyncFunction("prepareWeights") { _: String, _: Boolean ->
       throw FastwanUnavailableException()
     }
 

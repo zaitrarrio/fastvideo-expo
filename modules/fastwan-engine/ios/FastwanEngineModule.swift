@@ -3,10 +3,14 @@ import Foundation
 
 struct WeightsStateRecord: Record {
   @Field var status: String = "missing"
+  @Field var variant: String = "f4"
   @Field var ditBytes: Int64 = 0
   @Field var taeBytes: Int64 = 0
+  @Field var upscalerBytes: Int64 = 0
   @Field var expectedDitBytes: Int64 = 0
   @Field var expectedTaeBytes: Int64 = 0
+  @Field var expectedUpscalerBytes: Int64 = 0
+  @Field var includeUpscaler: Bool = false
 }
 
 struct GenerateOptionsRecord: Record {
@@ -18,6 +22,12 @@ struct GenerateOptionsRecord: Record {
   @Field var height: Int = 0
   @Field var frames: Int = 0
   @Field var steps: Int = 0
+  @Field var variant: String = "f4"
+  @Field var mode: String = "clip"
+  @Field var upscale: Int = 0
+  @Field var attention: String = "auto"
+  @Field var f16Mode: String = "off"
+  @Field var halfKv: Bool = true
 }
 
 internal final class FastwanException: GenericException<String> {
@@ -44,19 +54,23 @@ public class FastwanEngineModule: Module {
       true
     }
 
-    AsyncFunction("getWeightsState") { () -> WeightsStateRecord in
-      let state = self.core.weightsState()
+    AsyncFunction("getWeightsState") { (variant: String, includeUpscaler: Bool) -> WeightsStateRecord in
+      let state = self.core.weightsState(variant: variant, includeUpscaler: includeUpscaler)
       var record = WeightsStateRecord()
       record.status = state.status
+      record.variant = state.variant
       record.ditBytes = state.ditBytes
       record.taeBytes = state.taeBytes
+      record.upscalerBytes = state.upscalerBytes
       record.expectedDitBytes = state.expectedDitBytes
       record.expectedTaeBytes = state.expectedTaeBytes
+      record.expectedUpscalerBytes = state.expectedUpscalerBytes
+      record.includeUpscaler = state.includeUpscaler
       return record
     }
 
-    AsyncFunction("prepareWeights") { (promise: Promise) in
-      self.core.prepareWeights { result in
+    AsyncFunction("prepareWeights") { (variant: String, includeUpscaler: Bool, promise: Promise) in
+      self.core.prepareWeights(variant: variant, includeUpscaler: includeUpscaler) { result in
         switch result {
         case .success:
           promise.resolve()
@@ -88,11 +102,21 @@ public class FastwanEngineModule: Module {
         width: options.width,
         height: options.height,
         frames: options.frames,
-        steps: options.steps)
+        steps: options.steps,
+        variant: options.variant,
+        mode: options.mode,
+        upscale: options.upscale,
+        attention: options.attention,
+        f16Mode: options.f16Mode,
+        halfKv: options.halfKv)
       self.core.generateOnDevice(options: generateOptions) { result in
         switch result {
-        case .success(let videoUri):
-          promise.resolve(["videoUri": videoUri])
+        case .success(let generated):
+          promise.resolve([
+            "videoUri": generated.videoUri,
+            "framesWritten": generated.framesWritten,
+            "stopped": generated.stopped,
+          ] as [String: Any])
         case .failure(let error):
           promise.reject(FastwanException(error.localizedDescription))
         }
