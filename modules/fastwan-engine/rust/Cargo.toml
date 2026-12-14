@@ -1,0 +1,26 @@
+[package]
+name = "fastwan-engine-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI over fastwan-rs (native wgpu -> Metal on iOS) for the FastVideo Expo module: on-device FastWan 1.3B f4 + TAEHV generation."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "fastwan_engine_ffi"
+crate-type = ["staticlib", "rlib"]
+
+# fastwan-rs is public (verified 2026-12-14 via the GitHub API:
+# zaitrarrio/fastwan-rs, private=false), so an EAS build can fetch these git
+# dependencies with no credentials. Pinned to the verified main tip.
+[dependencies]
+fastwan-core = { git = "https://github.com/zaitrarrio/fastwan-rs", rev = "e04cd1401560518b094777a0d05cc5ead7c56f05" }
+fastwan-model = { git = "https://github.com/zaitrarrio/fastwan-rs", rev = "e04cd1401560518b094777a0d05cc5ead7c56f05" }
+fastwan-wgpu = { git = "https://github.com/zaitrarrio/fastwan-rs", rev = "e04cd1401560518b094777a0d05cc5ead7c56f05" }
+half = "2.7"
+
+[profile.release]
+opt-level = 3
+# Keep panic=unwind (the default): the C ABI catches panics at the boundary
+# and reports them through err_buf instead of aborting the host app.
+debug = false

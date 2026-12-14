@@ -27,9 +27,9 @@ export const MODELS: ModelCard[] = [
   {
     id: 'fastwan', engine: 'fastwan',
     name: 'FastWan',
-    tagline: 'Wan2.1-T2V-1.3B, distilled. Browser-proven Q4 tiny profile; remote GPU for v1, on-device native is a future path.',
+    tagline: 'Wan2.1-T2V-1.3B, distilled. Runs ON DEVICE by default (f4 DiT + TAEHV, ~900 MB one-time download; gallery prompts offline, custom prompts via a text-encoder endpoint). Remote (Studio) GPU also available.',
     ditSize: 'DiT Q4 0.88 GB (peak VRAM 1.5–1.9 GB)',
-    runtime: 'Remote GPU · on-device candidate',
+    runtime: 'On device (default) · Remote GPU option',
     variants: [
       { id: 'fastwan-1.3b', label: 'FastWan 1.3B · 3 steps', note: 'live catalog model; tiny size default' },
     ],

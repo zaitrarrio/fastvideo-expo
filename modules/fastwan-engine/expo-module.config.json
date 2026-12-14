@@ -1,0 +1,1 @@
+{"android":{"modules":["expo.modules.fastwanengine.FastwanEngineModule"]},"apple":{"modules":["FastwanEngineModule"]},"platforms":["apple","android"]}
