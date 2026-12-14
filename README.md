@@ -46,15 +46,19 @@ Engines: `h3`, `fastwan`, `ltx`, `longlive`. Catalog model ids include
 `fasth3-v2` (H3 default, 1344×768×124), `fastwan-1.3b` (480×272×33 Q4 tiny
 profile default in-app; 832×480×81 also served), LTX-2.5 distilled family,
 `longlive-1.3b`. SFwan submits under engine `fastwan` with model
-`self-forcing` / `history-forcing` (832×480, 4 steps/block defaults); if the
-Studio catalog has no causal-checkpoint knob yet, those ids ride along for
-when it lands, same as the decoder option below. Note: at the catalog commit researched, Studio jobs cannot
+`self-forcing-1.3b` / `history-forcing-1.3b`, task `long` (640×352×165,
+4 steps/block defaults) — the live catalog ids, verified 2026-12-14. Every
+variant id in `src/models.ts` was checked against the live `/api/catalog`
+that day (LTX under engine `fastvideo`: `ltx25-distill-sol` family;
+LongLive: `longlive2-rs` / `longlive-rs-1.0`, task `long`). Note: at the catalog commit researched, Studio jobs cannot
 select FastWan's stock VAE decoder (no catalog knob) even though
 `fastwan serve` supports `decoder:"taehv"|"vae"` per request — the app sends it
 in `options` for when the knob lands.
 
-**Demo mode** (default on) simulates a job and plays a stock sample video,
-labelled DEMO everywhere. It never presents sample footage as model output.
+**Demo mode** (off by default; toggle in Endpoint) simulates a job and plays
+a stock sample video, labelled DEMO everywhere. It never presents sample
+footage as model output. With demo off and no token entered, Generate says
+so instead of silently falling back to demo.
 
 ## Run / build
 
@@ -76,6 +80,8 @@ composer + examples, size/frames/steps/seed, submit→poll→playback
 (expo-video), save to camera roll, share sheet, local history, endpoint +
 SecureStore API key, connection test, honest error/demo states.
 
-Not yet verified: a live generation against a real Studio endpoint from the
-app (needs endpoint URL + token), and on-device playback — first EAS build
-result is reported with the release that adds it.
+Not yet verified: a live generation end-to-end from the app. Blockers as of
+2026-12-14: RunPod balance was -$0.10 (serverless `studio` endpoint exists,
+scale-to-zero, Blackwell 96 GB — jobs need balance), the studio token must
+be entered in-app once, and on-device playback needs the first EAS build
+(Apple credential setup still open).

@@ -1,7 +1,7 @@
 // Remote inference client — FastVideo Studio contract (fastvideo-studio@cdbf808e).
-// Models run on GPU pods/serverless, not on-device. No stable public endpoint is
-// recorded in-repo; endpoint is configurable (Studio Worker URL + STUDIO_TOKEN,
-// or a pod's studio-worker serve URL + token).
+// Models run on GPU pods/serverless, not on-device. Default endpoint is the live
+// Studio Worker (verified 2026-12-14: /api/catalog public, /api/health + jobs
+// need the studio token); endpoint stays configurable in-app.
 //   GET  {endpoint}/api/health        -> health (Bearer auth)
 //   GET  {endpoint}/api/catalog       -> public catalog
 //   POST {endpoint}/api/jobs          -> {id, status}  body: job input + backend
@@ -9,6 +9,8 @@
 //        status: IN_QUEUE|IN_PROGRESS|COMPLETED|FAILED; output.video_url = presigned MP4 (24h)
 //   POST {endpoint}/api/jobs/{id}/cancel
 // fv-serve native (/fv/v1/jobs) field aliases are also tolerated in parseJob.
+
+export const DEFAULT_ENDPOINT = 'https://fastvideo-studio.maximalize.workers.dev';
 
 export interface GenerateRequest {
   model: string;
@@ -22,6 +24,7 @@ export interface GenerateRequest {
   seed: number;
   decoder?: string;
   engine?: string;
+  task?: string;
   backend?: 'serverless' | 'pod';
 }
 
@@ -96,24 +99,32 @@ export class FastVideoClient {
     let data: any = null;
     try { data = text ? JSON.parse(text) : null; } catch { /* non-JSON */ }
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} from ${path}: ${data?.error?.message ?? data?.error ?? text.slice(0, 200)}`);
+      const err: any = new Error(`HTTP ${res.status} from ${path}: ${data?.error?.message ?? data?.error ?? text.slice(0, 200)}`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
 
   async health(): Promise<{ ok: boolean; detail: string }> {
-    for (const path of ['/api/health', '/health', '/api/catalog']) {
-      try {
-        const data = await this.json(path);
-        return { ok: true, detail: `${path} → ${JSON.stringify(data).slice(0, 160)}` };
-      } catch { /* try next */ }
+    try {
+      const data = await this.json('/api/health');
+      return { ok: true, detail: `Studio unlocked: ${JSON.stringify(data).slice(0, 160)}` };
+    } catch (e: any) {
+      if (e?.status === 401) {
+        return { ok: false, detail: 'Studio is reachable — enter the studio token below to unlock generation.' };
+      }
     }
+    try {
+      await this.json('/api/catalog');
+      return { ok: false, detail: 'Studio catalog reachable, but health check failed — check the studio token.' };
+    } catch { /* unreachable */ }
     return { ok: false, detail: `No health/info route answered at ${this.base}` };
   }
 
   async submit(req: GenerateRequest): Promise<Job> {
     const body = {
-      op: 'generate', engine: req.engine ?? req.model, model: req.variant, task: 't2v',
+      op: 'generate', engine: req.engine ?? req.model, model: req.variant, task: req.task ?? 't2v',
       prompt: req.prompt, negative_prompt: req.negative_prompt,
       width: req.width, height: req.height, frames: req.frames, seed: req.seed,
       options: { steps: req.steps, ...(req.decoder ? { decoder: req.decoder } : {}) },

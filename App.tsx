@@ -11,14 +11,14 @@ import { Directory, File, Paths } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import * as Sharing from 'expo-sharing';
 import { MODELS, ModelCard } from './src/models';
-import { FastVideoClient, Job, runDemoJob } from './src/api';
+import { DEFAULT_ENDPOINT, FastVideoClient, Job, runDemoJob } from './src/api';
 
 interface HistoryItem {
   id: string; model: string; variant: string; prompt: string;
   videoUrl: string; demo: boolean; createdAt: number;
 }
 const HISTORY_KEY = 'fastvideo.history.v1';
-const SETTINGS_KEY = 'fastvideo.settings.v1';
+const SETTINGS_KEY = 'fastvideo.settings.v2'; // v2: live Studio endpoint default, demo off
 
 function Chip({ label, active, onPress }: { label: string; active?: boolean; onPress: () => void }) {
   return (
@@ -48,9 +48,9 @@ export default function App() {
   const [frames, setFrames] = useState(MODELS[0].defaults.frames);
   const [steps, setSteps] = useState(MODELS[0].defaults.steps);
   const [seed, setSeed] = useState(7);
-  const [endpoint, setEndpoint] = useState('');
+  const [endpoint, setEndpoint] = useState(DEFAULT_ENDPOINT);
   const [apiKey, setApiKey] = useState('');
-  const [demoMode, setDemoMode] = useState(true);
+  const [demoMode, setDemoMode] = useState(false);
   const [health, setHealth] = useState('');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('Idle');
@@ -67,7 +67,7 @@ export default function App() {
         const h = await AsyncStorage.getItem(HISTORY_KEY);
         if (h) setHistory(JSON.parse(h));
         const s = await AsyncStorage.getItem(SETTINGS_KEY);
-        if (s) { const v = JSON.parse(s); setEndpoint(v.endpoint ?? ''); setDemoMode(v.demoMode ?? true); }
+        if (s) { const v = JSON.parse(s); setEndpoint(v.endpoint || DEFAULT_ENDPOINT); setDemoMode(v.demoMode ?? false); }
         const k = await SecureStore.getItemAsync('fastvideo.apiKey');
         if (k) setApiKey(k);
       } catch { /* first run */ }
@@ -80,11 +80,18 @@ export default function App() {
     else await SecureStore.deleteItemAsync('fastvideo.apiKey');
   }, []);
 
+  const applyDefaults = (d: ModelCard['defaults']) => {
+    setWidth(d.width); setHeight(d.height); setFrames(d.frames); setSteps(d.steps);
+  };
   const selectModel = (m: ModelCard) => {
     setModel(m); setVariant(m.variants[0].id); setPrompt(m.examples[0]);
-    setWidth(m.defaults.width); setHeight(m.defaults.height);
-    setFrames(m.defaults.frames); setSteps(m.defaults.steps);
+    applyDefaults(m.variants[0].defaults ?? m.defaults);
     if (m.decoders) setDecoder(m.decoders[0]);
+  };
+  const selectVariant = (id: string) => {
+    setVariant(id);
+    const v = model.variants.find((x) => x.id === id);
+    if (v?.defaults) applyDefaults(v.defaults);
   };
   const client = useMemo(
     () => (endpoint ? new FastVideoClient(endpoint, apiKey || undefined) : null),
@@ -120,15 +127,20 @@ export default function App() {
     const started = Date.now();
     const tick = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 500);
     try {
-      if (demoMode || !client) {
-        setStatus(demoMode ? 'Demo mode — simulated job' : 'No endpoint set — running demo instead');
+      if (demoMode) {
+        setStatus('Demo mode — simulated job');
         const job = await runDemoJob(setProgress, () => cancelRef.current);
         await finish(job, true);
         return;
       }
-      setStatus('Submitting…');
+      if (!client) { setStatus('Set the Studio endpoint below first.'); return; }
+      if (!apiKey) {
+        setStatus('Enter the studio token in Endpoint below — generation is locked without it. (Or turn on Demo mode for sample video.)');
+        return;
+      }
+      setStatus('Submitting to FastVideo Studio (GPU worker may cold-start)…');
       let job = await client.submit({
-        model: model.id, engine: model.engine, variant, prompt, negative_prompt: negative || undefined,
+        model: model.id, engine: model.engine, variant, task: model.variants.find((v) => v.id === variant)?.task, prompt, negative_prompt: negative || undefined,
         width, height, frames, steps, seed,
         decoder: model.decoders ? decoder : undefined,
       });
@@ -187,7 +199,7 @@ export default function App() {
       <Text style={styles.h2}>Variant</Text>
       <View style={styles.row}>
         {model.variants.map((v) => (
-          <Chip key={v.id} label={v.note ? `${v.label} — ${v.note}` : v.label} active={variant === v.id} onPress={() => setVariant(v.id)} />
+          <Chip key={v.id} label={v.note ? `${v.label} — ${v.note}` : v.label} active={variant === v.id} onPress={() => selectVariant(v.id)} />
         ))}
       </View>
       {model.decoders && (
@@ -234,7 +246,7 @@ export default function App() {
       <TextInput style={styles.input} placeholder="https://your-pod-or-serve.example" placeholderTextColor="#8a8f98"
         autoCapitalize="none" autoCorrect={false} value={endpoint}
         onChangeText={(t) => { setEndpoint(t); persistSettings(t, demoMode, apiKey); }} />
-      <TextInput style={styles.input} placeholder="API key (stored in SecureStore)" placeholderTextColor="#8a8f98"
+      <TextInput style={styles.input} placeholder="Studio token (stored in SecureStore)" placeholderTextColor="#8a8f98"
         autoCapitalize="none" autoCorrect={false} secureTextEntry value={apiKey}
         onChangeText={(t) => { setApiKey(t); persistSettings(endpoint, demoMode, t); }} />
       <View style={styles.row}>

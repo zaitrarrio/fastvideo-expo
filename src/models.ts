@@ -4,6 +4,9 @@ export interface Variant {
   id: string;
   label: string;
   note: string;
+  /** Catalog task for this variant (default 't2v'; causal models use 'long'). */
+  task?: string;
+  defaults?: { width: number; height: number; frames: number; steps: number };
 }
 
 export interface ModelCard {
@@ -28,11 +31,7 @@ export const MODELS: ModelCard[] = [
     ditSize: 'DiT Q4 0.88 GB (peak VRAM 1.5–1.9 GB)',
     runtime: 'Remote GPU · on-device candidate',
     variants: [
-      { id: 'fastwan-1.3b', label: 'FastWan 1.3B · Q4 tiny profile', note: 'default, browser-proven' },
-      { id: 'native', label: 'Native fp16', note: 'reference quality' },
-      { id: 'int8', label: 'INT8', note: '' },
-      { id: 'int4', label: 'INT4', note: '' },
-      { id: 'sim3', label: 'sim3 (3-bit sim)', note: 'simulation only, degraded' },
+      { id: 'fastwan-1.3b', label: 'FastWan 1.3B · 3 steps', note: 'live catalog model; tiny size default' },
     ],
     decoders: ['taehv', 'vae'],
     defaults: { width: 480, height: 272, frames: 33, steps: 3 },
@@ -49,11 +48,11 @@ export const MODELS: ModelCard[] = [
     ditSize: 'DiT ~2.6 GB bf16 (published generator 5.7 GB fp32) · Q4 ~0.9 GB (estimate)',
     runtime: 'Remote GPU · on-device candidate',
     variants: [
-      { id: 'self-forcing', label: 'Self-Forcing', note: 'causal streaming, default' },
-      { id: 'history-forcing', label: 'History-Forcing', note: 'causal, verified checkpoint' },
+      { id: 'self-forcing-1.3b', label: 'Self-Forcing 1.3B', note: 'causal streaming, default', task: 'long' },
+      { id: 'history-forcing-1.3b', label: 'History-Forcing 1.3B', note: 'causal, verified checkpoint', task: 'long' },
     ],
     decoders: ['taehv', 'vae'],
-    defaults: { width: 832, height: 480, frames: 161, steps: 4 },
+    defaults: { width: 640, height: 352, frames: 165, steps: 4 },
     examples: [
       'A continuous drone flight over a coastal cliff at sunrise, waves below',
       'Walking through a rainy neon street, reflections shifting as the camera moves',
@@ -67,11 +66,11 @@ export const MODELS: ModelCard[] = [
     ditSize: 'DiT ~42 GB class (encoder excluded)',
     runtime: 'Remote GPU only',
     variants: [
-      { id: 'h3', label: 'H3', note: 'T2VA' },
+      { id: 'fasth3-v2', label: 'FastH3 v2', note: 'catalog default, 8-step' },
       { id: 'h3-turbo4', label: 'H3 Turbo4', note: '4-step' },
       { id: 'h3-turbo8', label: 'H3 Turbo8', note: '8-step' },
       { id: 'h3-plug4', label: 'H3 Plug4', note: '' },
-      { id: 'fasth3-v2', label: 'FastH3 v2', note: '' },
+      { id: 'h3', label: 'H3', note: 'T2VA, 49-step' },
       { id: 'fasth3-omni', label: 'FastH3 Omni', note: '' },
       { id: 'pika-flex', label: 'Pika Flex', note: '' },
       { id: 'regen-2k', label: 'Regen 2K', note: '' },
@@ -84,17 +83,17 @@ export const MODELS: ModelCard[] = [
     ],
   },
   {
-    id: 'ltx', engine: 'ltx',
+    id: 'ltx', engine: 'fastvideo',
     name: 'LTX-2.5 Distilled',
     tagline: '22B, 8-step distilled. Gemma encoder via text-encoder service; DiT + connectors/VAE on remote GPU.',
     ditSize: 'DiT ~38 GB + connectors/VAE ~8 GB (encoder excluded)',
     runtime: 'Remote GPU only',
     variants: [
-      { id: 'ltx25-distill', label: 'Distilled 8-step', note: 'default' },
-      { id: 'ltx25-distill-inplace', label: 'Distilled in-place', note: 'latents resident' },
-      { id: 'ltx25-full', label: 'Full', note: 'more steps' },
+      { id: 'ltx25-distill-sol', label: 'LTX-2.5 Turbo (Sol)', note: 'catalog default, audio' },
+      { id: 'ltx25-distill-dense', label: 'LTX-2.5 Distilled (dense)', note: 'audio' },
+      { id: 'ltx25-distill-sol-nvfp4-taehv', label: 'LTX-2.5 Turbo NVFP4 + TAEHV', note: 'audio' },
     ],
-    defaults: { width: 768, height: 512, frames: 97, steps: 8 },
+    defaults: { width: 832, height: 480, frames: 121, steps: 8 },
     examples: [
       'A ballerina spinning on a rooftop at blue hour, city lights below',
       'Macro shot of a bee landing on a sunflower, wings in slow motion',
@@ -108,10 +107,10 @@ export const MODELS: ModelCard[] = [
     ditSize: '1.3B DiT ~2.7 GB fp16 / 1.4 GB int8 · 2.0 5B bf16 ~10 GB, NVFP4 ~2.5 GB',
     runtime: '1.3B on-device candidate · 2.0 remote GPU',
     variants: [
-      { id: 'longlive-1.3b', label: 'LongLive 1.3B', note: 'Wan2.1-T2V-1.3B + LoRA ~256 MB' },
-      { id: 'longlive-2.0-5b', label: 'LongLive 2.0 5B', note: 'Wan2.2-TI2V-5B, 720p realtime on GB200' },
+      { id: 'longlive2-rs', label: 'LongLive 2.0 5B', note: 'catalog default', task: 'long', defaults: { width: 1280, height: 704, frames: 253, steps: 4 } },
+      { id: 'longlive-rs-1.0', label: 'LongLive 1.0 1.3B', note: 'Wan2.1-T2V-1.3B + LoRA', task: 'long', defaults: { width: 832, height: 480, frames: 237, steps: 4 } },
     ],
-    defaults: { width: 832, height: 480, frames: 161, steps: 4 },
+    defaults: { width: 1280, height: 704, frames: 253, steps: 4 },
     examples: [
       'A continuous walk through a bustling night market, lanterns swaying',
       'Flying over a river canyon that slowly turns into a waterfall',
