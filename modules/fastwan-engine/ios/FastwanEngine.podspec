@@ -47,8 +47,12 @@ Pod::Spec.new do |s|
   }
   # The app target also needs the search path when it links the static
   # framework's objects; propagate it.
+  # OTHER_LDFLAGS must be here too: pod_target_xcconfig flags do not
+  # propagate to the app link for a static framework (proven EAS build
+  # 2546ec40: staticlib staged, app link still undefined _fw_engine_*).
   s.user_target_xcconfig = {
     'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]' => '$(inherited) "$(PODS_ROOT)/../../modules/fastwan-engine/rust/prebuilt/aarch64-apple-ios"',
-    'LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]' => '$(inherited) "$(PODS_ROOT)/../../modules/fastwan-engine/rust/prebuilt/aarch64-apple-ios-sim"'
+    'LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]' => '$(inherited) "$(PODS_ROOT)/../../modules/fastwan-engine/rust/prebuilt/aarch64-apple-ios-sim"',
+    'OTHER_LDFLAGS' => '$(inherited) -lfastwan_engine'
   }
 end
