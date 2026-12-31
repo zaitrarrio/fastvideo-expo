@@ -11,6 +11,7 @@
       "supportsTablet": true,
       "bundleIdentifier": "ai.advancedai.fastvideo",
       "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Connect to your paired fvd desktop to render and compare video clips.",
         "NSPhotoLibraryAddUsageDescription": "Save generated videos to your camera roll.",
         "ITSAppUsesNonExemptEncryption": false
       }
