@@ -125,9 +125,36 @@ struct FVDRow: Codable,Identifiable {
     var width,height:Int?
     var audio:Bool?
     var filename,detail,error:String?
+    var sourceSeconds:Double?
+    var speed:Double?
     var realtime:Double? { guard let seconds,let wait,wait>0 else{return nil};return seconds/wait }
 }
+struct FVDSummary: Codable,Identifiable {
+    let model,route:String
+    let passes,failures:Int
+    let medianSeconds,medianSpeed:Double?
+    var id:String {model}
+}
 struct FVDRun: Codable {
+    var summaries:[FVDSummary] {
+        func median(_ samples:[Double])->Double? {
+            guard !samples.isEmpty else {return nil}
+            let x=samples.sorted()
+            return (x[(x.count-1)/2]+x[x.count/2])/2
+        }
+        return FVDModel.catalog.compactMap { spec -> FVDSummary? in
+            let attempts=rows.filter{$0.model==spec.id}
+            guard let first=attempts.first else{return nil}
+            let ok=attempts.filter{$0.error==nil}
+            return FVDSummary(model:spec.id,route:first.route,passes:ok.count,failures:attempts.count-ok.count,
+                 medianSeconds:median(ok.compactMap{$0.wait}),medianSpeed:median(ok.compactMap{$0.realtime}))
+        }
+    }
+    var hardware:String = {
+        var system=utsname()
+        uname(&system)
+        return withUnsafeBytes(of:&system.machine){ String(decoding:$0.prefix(while:{$0 != 0}),as:UTF8.self) }
+    }()
     var id=UUID()
     var date=Date()
     var build=Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "dev"
@@ -140,7 +167,10 @@ struct FVDRun: Codable {
     func save() throws {
         let enc=JSONEncoder()
         enc.outputFormatting=[.prettyPrinted,.sortedKeys]
-        try enc.encode(self).write(to:file,options:.atomic)
+        var data=try JSONSerialization.jsonObject(with:enc.encode(self)) as? [String:Any] ?? [:]
+        data["summary"]=try JSONSerialization.jsonObject(with:enc.encode(summaries))
+        data["timing"]="Seconds from preparation to exported file, including delivery. Medians include the first successful pass."
+        try JSONSerialization.data(withJSONObject:data,options:[.prettyPrinted,.sortedKeys]).write(to:file,options:.atomic)
     }
 }
 
@@ -279,6 +309,13 @@ struct FVDStudio:View {
         Section("Results · \(report.rows.filter{$0.error==nil}.count) completed") {
             Text(report.prompt).lineLimit(3)
             Text("Total includes preparation, rendering, delivery and export. Speed is output seconds per second waited. Compare similar resolutions and routes.").font(.caption)
+            ForEach(report.summaries) { metric in
+                if let t=metric.medianSeconds,let speed=metric.medianSpeed {
+                    LabeledContent(metric.model,value:String(format:"%.2f s · %.3f×",t,speed))
+                        .font(.subheadline.monospacedDigit())
+                }
+            }
+            Text("Median of successful passes, including the first.").font(.caption)
             ForEach(report.rows) { row in
                 VStack(alignment:.leading,spacing:5) {
                     Text("\(row.model) · Pass \(row.pass)").font(.headline)
@@ -288,6 +325,7 @@ struct FVDStudio:View {
                         Text(String(format:"%.2f s total  ·  %.3f×  ·  %.2f s clip",wall,speed,seconds)).monospacedDigit()
                         Text("\(row.width ?? 0)×\(row.height ?? 0) · \(Int((row.fps ?? 0).rounded())) fps · \(row.audio==true ? "AV" : "Silent")").font(.caption)
                         if let engine=row.engine {Text(String(format:"Render %.2f s",engine)).font(.caption)}
+                        if let detail=row.detail { ShareLink(item:URL.documentsDirectory.appending(path:detail)){Text("Engine report")} }
                         if let file=row.filename {
                             NavigationLink("Play & share") {FVDClipView(url:URL.documentsDirectory.appending(path:file))}
                         }
@@ -314,6 +352,9 @@ struct FVDStudio:View {
                 let start=ProcessInfo.processInfo.systemUptime
                 do {
                     let output=try await generate(item,text)
+                    let original=try await AVURLAsset(url:output.url).load(.duration).seconds
+                    guard original.isFinite,original>0 else { throw FVDFailure("Invalid media duration") }
+                    row.sourceSeconds=original
                     let movie=try await ClipLimit.apply(output.url,seconds:length)
                     row.wait=ProcessInfo.processInfo.systemUptime-start
                     row.engine=output.engine
@@ -326,7 +367,7 @@ struct FVDStudio:View {
                     row.width=Int(size.width); row.height=Int(size.height)
                     row.fps=Double(try await video.load(.nominalFrameRate))
                     row.audio = try await !asset.loadTracks(withMediaType:.audio).isEmpty
-                    row.seconds=duration; row.filename=movie.lastPathComponent
+                    row.seconds=duration; row.filename=movie.lastPathComponent; row.speed=row.realtime
                 } catch {row.error=error.localizedDescription;row.wait=ProcessInfo.processInfo.systemUptime-start}
                 batch.rows.append(row)
                 run=batch

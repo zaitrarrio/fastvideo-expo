@@ -11,6 +11,32 @@ jobs:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - run: xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.4 -typecheck modules/fastwan-engine/ios/FVDStudio.swift
+      - name: Test complete profile matrix, frame constraints and medians
+        run: |
+          echo 'import Foundation' > profiles.swift
+          sed -n '/^struct FVDModel:/,/^}/p; /^struct FVDRow:/,/^}/p; /^struct FVDSummary:/,/^}/p; /^struct FVDRun:/,/^}/p' modules/fastwan-engine/ios/FVDStudio.swift >> profiles.swift
+          cat >> profiles.swift <<'SWIFT'
+          let names=["fastwan","fastwan-int4","sfwan","sfwan-int4","longlive","longlive-int4","javisdit","kandinsky-lite","ltx","ltx-graph","h3-orbit"]
+          assert(FVDModel.catalog.map{$0.id}.sorted()==names.sorted())
+          for item in FVDModel.catalog {
+              assert(item.frames(0)==nil)
+              for t in [0.5,1,2] {
+                  if item.fixed {assert(item.frames(t)==nil); continue}
+                  let f=item.frames(t)!
+                  if item.id.hasPrefix("sfwan") || item.id.hasPrefix("longlive") {assert((f+3)%12==0)}
+                  if item.id=="ltx" {assert((f-1)%8==0)}
+                  if item.id.hasPrefix("fastwan"){assert((f-1)%4==0)}
+              }
+          }
+          var run=FVDRun(prompt:"test",length:1)
+          for time in [6.0,2,4,999] {
+              run.rows.append(FVDRow(id:UUID(),model:"fastwan",route:"test",pass:1,wait:time,seconds:1,error:time==999 ? "failed" : nil))
+          }
+          assert(run.summaries.first?.medianSeconds==4)
+          assert(run.summaries.first?.medianSpeed==0.25)
+          assert(run.summaries.first?.failures==1)
+          SWIFT
+          swift profiles.swift
       - uses: actions/setup-node@v4
         with: {node-version: 24}
       - run: npm ci --ignore-scripts
