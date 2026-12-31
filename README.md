@@ -224,3 +224,7 @@ prompts, and a live remote generation end-to-end from the app. Blockers as of
 scale-to-zero, Blackwell 96 GB — jobs need balance), the studio token must
 be entered in-app once, and on-device playback needs the first EAS build
 (Apple credential setup still open).
+
+## iOS fvd comparison
+
+In a new native build, tap Generate & compare · fvd desktop. Start the current fvd serve on a private network, paste its session link and choose models. This comparison sheet uses the paired desktop for all 11 profiles. It runs independently of the on-device and Studio generation buttons. Install the weights on the paired computer first. CUDA previews require the corresponding OTS environment. Javis and Kandinsky prompt encoding requires explicit opt-in and the desktop's configured HTTPS encoder. Reports contain the prompt and timings but no access token. Choose Native to avoid client trimming. A new native build is required after changes to the local module.

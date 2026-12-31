@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import Foundation
+import SwiftUI
 
 struct WeightsStateRecord: Record {
   @Field var status: String = "missing"
@@ -47,6 +48,16 @@ public class FastwanEngineModule: Module {
 
   public func definition() -> ModuleDefinition {
     Name("FastwanEngine")
+    AsyncFunction("openComparison") { (promise: Promise) in
+      DispatchQueue.main.async {
+        guard let presenter = self.appContext?.utilities?.currentViewController() else {
+          promise.reject("NO_VIEW", "Open FastVideo before starting a comparison.")
+          return
+        }
+        let controller = UIHostingController(rootView: NavigationStack { FVDStudio() }.preferredColorScheme(.dark).tint(.mint))
+        presenter.present(controller, animated: true) { promise.resolve(nil) }
+      }
+    }
 
     Events("onWeightsProgress", "onGenerateProgress")
 

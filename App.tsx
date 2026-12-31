@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Switch,
+  ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, Switch,
   Text, TextInput, View,
 } from 'react-native';
+import { requireOptionalNativeModule } from 'expo';
 import { StatusBar } from 'expo-status-bar';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -23,6 +24,8 @@ import {
   selectionForMode, sizeOptionState, sizesForMode, upscaleOptionState,
   variantInfo, variantOptionState, variantsForMode, weightsUiState,
 } from './src/ondevice';
+
+const fvd = Platform.OS === 'ios' ? requireOptionalNativeModule<{openComparison?: () => Promise<void>}>('FastwanEngine') : null;
 
 interface HistoryItem {
   id: string; model: string; variant: string; prompt: string;
@@ -399,12 +402,9 @@ export default function App() {
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
       <StatusBar style="light" />
       <Text style={styles.hero}>FastVideo</Text>
-      <Text style={styles.sub}>
-        Debuting H3 · FastWan · SFwan · LTX-2.5 · LongLive. FastWan (clip),
-        SFwan (long) and LongLive 1.0 generate ON DEVICE by default in the
-        verified iPhone matrix, with optional ×2 upscale; H3 · LTX run on
-        remote GPU. Sizes are DiT-only.
-      </Text>
+      {fvd?.openComparison && <Chip label="Generate & compare · fvd desktop" disabled={busy || downloading}
+        onPress={() => { void fvd.openComparison?.().catch((e: Error) => Alert.alert('Comparison', e.message)); }} />}
+      <Text style={styles.sub}>Choose a model below to generate on iPhone or with Studio.</Text>
       {demoMode && !onDevice && <Text style={styles.demoBanner}>DEMO MODE — results are sample video, not model output (demo never applies to on-device generation)</Text>}
       {MODELS.map((m) => (
         <Pressable key={m.id} onPress={() => selectModel(m)} style={[styles.card, model.id === m.id && styles.cardActive]}>
@@ -496,7 +496,7 @@ export default function App() {
           <Text style={styles.h2}>Length</Text>
           <View style={styles.row}>
             {lengthsForMode(odMode).map((f) => (
-              <Chip key={f} label={`${f} frames · ~${Math.round(f / 16)}s`}
+              <Chip key={f} label={`${f} frames · ${(f / 16).toFixed(2)}s`}
                 disabled={!framesOptionState(odMode, odWidth, odHeight, f).supported}
                 active={odFrames === f}
                 onPress={() => updateOd(odMode === 'longlive' ? { longliveFrames: f }
